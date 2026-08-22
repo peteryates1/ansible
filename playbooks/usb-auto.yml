@@ -8,6 +8,7 @@
 #   ansible-playbook playbooks/usb-auto.yml -e vm_name=jop-claude -e usb_id=09fb:6001
 #   ansible-playbook playbooks/usb-auto.yml -e vm_name=jop-claude -e usb_id=0403:6010 -e "usb_name='Arrow USB Blaster'"
 #   ansible-playbook playbooks/usb-auto.yml -e vm_name=pico1 -e usb_id=2e8a:000a -e usb_serial=E661234
+#   ansible-playbook playbooks/usb-auto.yml -e vm_name=jop-claude -e usb_id=1a86:7523 -e usb_port=1-2.1.3
 
 - name: Set up USB auto-passthrough
   hosts: localhost
@@ -18,6 +19,7 @@
     requested_usb_id: "{{ usb_id | default('') }}"
     requested_usb_name: "{{ usb_name | default('') }}"
     requested_usb_serial: "{{ usb_serial | default('') }}"
+    requested_usb_port: "{{ usb_port | default('') }}"
     usb_lock_dir: /var/lock/vm-usb
     passthrough_script: /usr/local/bin/vm-usb-passthrough
     udev_rules_dir: /etc/udev/rules.d
@@ -131,6 +133,11 @@
         usb_serial: ""
       when: usb_serial is not defined
 
+    - name: Set USB port for physical-port-based disambiguation
+      set_fact:
+        usb_port: "{{ requested_usb_port }}"
+        usb_port_safe: "{{ requested_usb_port | replace('.', '_') }}"
+
     - name: Ensure USB lock directory exists
       file:
         path: "{{ usb_lock_dir }}"
@@ -188,7 +195,11 @@
             [ -f "$rule" ] || continue
             base="$(basename "$rule" .rules)"
             suffix="${base#90-vm-usb-${DOMAIN}-}"
-            if [[ "$suffix" =~ ^([0-9a-f]{8})-(.+)$ ]]; then
+            if [[ "$suffix" =~ ^([0-9a-f]{8})-port-(.+)$ ]]; then
+              devid="${BASH_REMATCH[1]}"
+              port_safe="${BASH_REMATCH[2]}"
+              serial="port:${port_safe//_/.}"
+            elif [[ "$suffix" =~ ^([0-9a-f]{8})-(.+)$ ]]; then
               devid="${BASH_REMATCH[1]}"
               serial="${BASH_REMATCH[2]}"
             elif [[ "$suffix" =~ ^([0-9a-f]{8})$ ]]; then
@@ -227,6 +238,13 @@
           ATTACH_BUS="${6:-}"
           ATTACH_DEV="${7:-}"
 
+          # Port-based disambiguation: SERIAL="port:<sysfs_path>"
+          PORT=""
+          if [[ "${SERIAL:-}" == port:* ]]; then
+            PORT="${SERIAL#port:}"
+            SERIAL=""
+          fi
+
           [ -n "$ACTION" ] && [ -n "$VM" ] && [ -n "$VENDOR" ] && [ -n "$PRODUCT" ] || exit 1
 
           LOCK_DIR="/var/lock/vm-usb"
@@ -237,7 +255,7 @@
           flock -w 10 9 || exit 1
 
           log() { logger -t vm-usb-passthrough "$@"; }
-          log "$ACTION $VM $VENDOR:$PRODUCT${SERIAL:+ serial=$SERIAL}"
+          log "$ACTION $VM $VENDOR:$PRODUCT${SERIAL:+ serial=$SERIAL}${PORT:+ port=$PORT}"
 
           # User with SSH access to guest VMs (for xHCI recovery)
           GUEST_SSH_USER="{{ lookup('env', 'USER') }}"
@@ -260,7 +278,52 @@
             return 1
           }
 
+          # Find USB device by physical port path (sysfs kernel name, e.g. 1-2.1.3).
+          # Sets FOUND_BUS and FOUND_DEV on success, returns 1 if port not present.
+          find_usb_device_by_port() {
+            local port="$1"
+            local sysfs_dev="/sys/bus/usb/devices/${port}"
+            [ -d "$sysfs_dev" ] || return 1
+            FOUND_BUS=$(cat "$sysfs_dev/busnum")
+            FOUND_DEV=$(cat "$sysfs_dev/devnum")
+            return 0
+          }
+
           RULES_DIR="/etc/udev/rules.d"
+
+          # Unbind host interface drivers (e.g. uvcvideo) from a USB device
+          # before passthrough.  Without this, the driver races to reclaim
+          # the interfaces after libvirt's USBDEVFS_DISCONNECT, causing QEMU
+          # to briefly present the device then lose access to it.
+          unbind_host_usb_interfaces() {
+            local bus="${1:-}" dev="${2:-}"
+            [ -n "$bus" ] && [ -n "$dev" ] || return 0
+
+            local sysfs_dev=""
+            for d in /sys/bus/usb/devices/[0-9]*; do
+              [ -f "$d/busnum" ] || continue
+              [ "$(cat "$d/busnum")" = "$bus" ] || continue
+              [ "$(cat "$d/devnum")" = "$dev" ] || continue
+              sysfs_dev="$d"
+              break
+            done
+            [ -n "$sysfs_dev" ] || return 0
+
+            local dev_id
+            dev_id=$(basename "$sysfs_dev")
+
+            for iface_dir in /sys/bus/usb/devices/${dev_id}:*; do
+              [ -d "$iface_dir" ] || continue
+              local driver
+              driver=$(readlink "$iface_dir/driver" 2>/dev/null | xargs basename 2>/dev/null || true)
+              [ -z "$driver" ] && continue
+              local iface_id
+              iface_id=$(basename "$iface_dir")
+              if echo "$iface_id" > "/sys/bus/usb/drivers/${driver}/unbind" 2>/dev/null; then
+                log "Pre-attach: unbound ${driver} from ${iface_id}"
+              fi
+            done
+          }
 
           # Detach stale USB devices from VM that are no longer present on host.
           # Only detaches devices from other auto-passthrough rules for the same
@@ -308,6 +371,43 @@
             done
 
             rm -f "$tmpxml"
+          }
+
+          # Detach any bus:device-addressed hostdevs from the VM live config
+          # that reference USB devices no longer present in lsusb.
+          # Prevents port exhaustion when watcher cleanup fails after unplug.
+          cleanup_stale_bus_device_hostdevs() {
+            local vm="$1"
+            local tmpxml
+            tmpxml=$(mktemp /tmp/usb-stale-bd-XXXXXX.xml)
+            trap "rm -f '$tmpxml'" RETURN
+
+            # Current lsusb as "bus dev" pairs (decimal)
+            local current_devs
+            current_devs=$(lsusb | awk '{printf "%d %d\n", $2, $4+0}')
+
+            virsh -c qemu:///system dumpxml "$vm" 2>/dev/null | \
+              grep -oE "bus='[0-9]+' device='[0-9]+'" | \
+              sed "s/bus='\([0-9]*\)' device='\([0-9]*\)'/\1 \2/" | \
+              while read -r bus dev; do
+                bd_bus=$((10#$bus))
+                bd_dev=$((10#$dev))
+
+                # Keep if the device is still present in lsusb
+                echo "$current_devs" | grep -q "^${bd_bus} ${bd_dev}$" && continue
+
+                cat > "$tmpxml" <<STXML
+          <hostdev mode='subsystem' type='usb' managed='yes'>
+            <source>
+              <address bus='${bd_bus}' device='${bd_dev}'/>
+            </source>
+          </hostdev>
+          STXML
+
+                if virsh -c qemu:///system detach-device "$vm" "$tmpxml" --live 2>/dev/null; then
+                  log "Detached stale bus:device ${bd_bus}:${bd_dev} from $vm"
+                fi
+              done
           }
 
           # Run a command inside a guest VM via SSH.
@@ -394,6 +494,8 @@
 
               # Detach stale devices from other auto-passthrough rules
               cleanup_stale "$VM" "$VENDOR" "$PRODUCT"
+              # Detach any accumulated stale bus:device hostdevs
+              cleanup_stale_bus_device_hostdevs "$VM"
 
               xml=$(mktemp /tmp/usb-passthrough-XXXXXX.xml)
               trap "rm -f '$xml'" EXIT
@@ -402,6 +504,19 @@
                 # Serial specified: find exact device in sysfs
                 if ! find_usb_device "$VENDOR" "$PRODUCT" "$SERIAL"; then
                   log "Device $VENDOR:$PRODUCT serial $SERIAL not found on host"
+                  exit 0
+                fi
+                cat > "$xml" <<XMLEOF
+          <hostdev mode='subsystem' type='usb' managed='yes'>
+            <source>
+              <address bus='${FOUND_BUS}' device='${FOUND_DEV}'/>
+            </source>
+          </hostdev>
+          XMLEOF
+              elif [ -n "$PORT" ]; then
+                # Port specified: find device at this physical port in sysfs
+                if ! find_usb_device_by_port "$PORT"; then
+                  log "Device $VENDOR:$PRODUCT at port $PORT not found on host"
                   exit 0
                 fi
                 cat > "$xml" <<XMLEOF
@@ -446,6 +561,13 @@
                 fi
               fi
 
+              # Unbind host interface drivers before attach so QEMU can claim cleanly
+              if [ -n "${FOUND_BUS:-}" ] && [ -n "${FOUND_DEV:-}" ]; then
+                unbind_host_usb_interfaces "$FOUND_BUS" "$FOUND_DEV"
+              elif [ -n "${bus:-}" ] && [ -n "${device:-}" ]; then
+                unbind_host_usb_interfaces "$bus" "$device"
+              fi
+
               start_watcher=0
               err=$(virsh -c qemu:///system attach-device "$VM" "$xml" --live 2>&1) && {
                 log "Attached $VENDOR:$PRODUCT to $VM"
@@ -469,8 +591,8 @@
 
                 # Launch watcher in its own systemd scope (survives udev cgroup cleanup)
                 systemd-run --quiet --scope -- \
-                  /usr/local/bin/vm-usb-passthrough watch "$VM" "$VENDOR" "$PRODUCT" "$SERIAL" \
-                  "${FOUND_BUS:-}" "${FOUND_DEV:-}" &
+                  /usr/local/bin/vm-usb-passthrough watch "$VM" "$VENDOR" "$PRODUCT" \
+                  "${SERIAL:-}${PORT:+port:$PORT}" "${FOUND_BUS:-}" "${FOUND_DEV:-}" &
               fi
               ;;
 
@@ -485,6 +607,14 @@
               trap "rm -f '$xml'" EXIT
 
               if [ -n "$SERIAL" ] && find_usb_device "$VENDOR" "$PRODUCT" "$SERIAL"; then
+                cat > "$xml" <<XMLEOF
+          <hostdev mode='subsystem' type='usb' managed='yes'>
+            <source>
+              <address bus='${FOUND_BUS}' device='${FOUND_DEV}'/>
+            </source>
+          </hostdev>
+          XMLEOF
+              elif [ -n "$PORT" ] && find_usb_device_by_port "$PORT"; then
                 cat > "$xml" <<XMLEOF
           <hostdev mode='subsystem' type='usb' managed='yes'>
             <source>
@@ -516,18 +646,20 @@
               exec 9>&-
               set +e
 
-              log "Watcher started for $VENDOR:$PRODUCT${SERIAL:+ serial=$SERIAL}${ATTACH_BUS:+ bus=$ATTACH_BUS:$ATTACH_DEV} on $VM"
+              log "Watcher started for $VENDOR:$PRODUCT${SERIAL:+ serial=$SERIAL}${PORT:+ port=$PORT}${ATTACH_BUS:+ bus=$ATTACH_BUS:$ATTACH_DEV} on $VM"
 
               while sleep 2; do
                 virsh -c qemu:///system domstate "$VM" 2>/dev/null | grep -q running || { log "Watcher: VM $VM not running"; break; }
 
                 if [ -n "$SERIAL" ]; then
                   find_usb_device "$VENDOR" "$PRODUCT" "$SERIAL" && continue
+                elif [ -n "$PORT" ]; then
+                  [ -d "/sys/bus/usb/devices/$PORT" ] && continue
                 else
                   lsusb -d "${VENDOR}:${PRODUCT}" >/dev/null 2>&1 && continue
                 fi
 
-                log "Watcher: $VENDOR:$PRODUCT${SERIAL:+ serial=$SERIAL} gone from host, detaching from $VM"
+                log "Watcher: $VENDOR:$PRODUCT${SERIAL:+ serial=$SERIAL}${PORT:+ port=$PORT} gone from host, detaching from $VM"
 
                 xml=$(mktemp /tmp/usb-watch-XXXXXX.xml)
                 if [ -n "$ATTACH_BUS" ] && [ -n "$ATTACH_DEV" ]; then
@@ -566,11 +698,14 @@
 
     - name: Create udev rule for auto-passthrough
       copy:
-        dest: "{{ udev_rules_dir }}/90-vm-usb-{{ requested_vm_name }}-{{ usb_vendor }}{{ usb_product }}{{ '-' + usb_serial if usb_serial else '' }}.rules"
+        dest: "{{ udev_rules_dir }}/90-vm-usb-{{ requested_vm_name }}-{{ usb_vendor }}{{ usb_product }}{{ '-port-' + usb_port_safe if usb_port else ('-' + usb_serial if usb_serial else '') }}.rules"
         mode: '0644'
         content: |
-          # Auto-passthrough USB {{ usb_vendor }}:{{ usb_product }}{{ ' serial ' + usb_serial if usb_serial else '' }} to VM {{ requested_vm_name }}
-          {% if usb_serial %}
+          # Auto-passthrough USB {{ usb_vendor }}:{{ usb_product }}{% if usb_port %} port {{ usb_port }}{% elif usb_serial %} serial {{ usb_serial }}{% endif %} to VM {{ requested_vm_name }}
+          {% if usb_port %}
+          ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", KERNELS=="{{ usb_port }}", ATTR{idVendor}=="{{ usb_vendor }}", ATTR{idProduct}=="{{ usb_product }}", RUN+="/bin/sh -c '{{ passthrough_script }} attach {{ requested_vm_name }} {{ usb_vendor }} {{ usb_product }} port:{{ usb_port }} &'"
+          ACTION=="remove", SUBSYSTEM=="usb", KERNELS=="{{ usb_port }}", ENV{ID_VENDOR_ID}=="{{ usb_vendor }}", ENV{ID_MODEL_ID}=="{{ usb_product }}", RUN+="/bin/sh -c '{{ passthrough_script }} detach {{ requested_vm_name }} {{ usb_vendor }} {{ usb_product }} port:{{ usb_port }} &'"
+          {% elif usb_serial %}
           ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="{{ usb_vendor }}", ATTR{idProduct}=="{{ usb_product }}", ATTR{serial}=="{{ usb_serial }}", RUN+="/bin/sh -c '{{ passthrough_script }} attach {{ requested_vm_name }} {{ usb_vendor }} {{ usb_product }} {{ usb_serial }} &'"
           ACTION=="remove", SUBSYSTEM=="usb", ENV{ID_VENDOR_ID}=="{{ usb_vendor }}", ENV{ID_MODEL_ID}=="{{ usb_product }}", ENV{ID_SERIAL_SHORT}=="{{ usb_serial }}", RUN+="/bin/sh -c '{{ passthrough_script }} detach {{ requested_vm_name }} {{ usb_vendor }} {{ usb_product }} {{ usb_serial }} &'"
           {% else %}
@@ -594,6 +729,7 @@
         fi
 
         serial="{{ usb_serial | default('') }}"
+        port="{{ usb_port | default('') }}"
         bus=""
         device=""
 
@@ -608,6 +744,13 @@
             device=$(cat "$d/devnum")
             break
           done
+        elif [ -n "$port" ]; then
+          # Find device at specific physical port
+          sysfs_dev="/sys/bus/usb/devices/${port}"
+          if [ -d "$sysfs_dev" ]; then
+            bus=$(cat "$sysfs_dev/busnum")
+            device=$(cat "$sysfs_dev/devnum")
+          fi
         else
           dev_line=$(lsusb -d "{{ usb_vendor }}:{{ usb_product }}" 2>/dev/null | head -1 || true)
           if [ -n "$dev_line" ]; then

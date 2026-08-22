@@ -27,6 +27,7 @@
 #   ./vm usb-cleanup jop01              # Remove stale USB entries (unplugged devices)
 #   ./vm usb-auto pico 2e8a:000a                                    # Auto-passthrough USB device to VM
 #   ./vm usb-auto jop-claude 09fb:6001 "Altera Blaster"             # Auto-passthrough with name filter
+#   ./vm usb-auto jop-claude 1a86:7523 --port 1-2.1.3              # Auto-passthrough duplicate no-serial by port
 #   ./vm usb-auto-remove pico 2e8a:000a                             # Remove auto-passthrough
 #   ./vm usb-auto-list                                               # List active auto-passthrough rules
 #   ./vm usb-fix pico                                                 # Fix stuck guest USB (xHCI reset)
@@ -551,12 +552,13 @@ case "$ACTION" in
         ;;
     usb-auto)
         if [ -z "$VM_NAME" ] || [ -z "$ARG3" ]; then
-            echo "Usage: $0 usb-auto <vm_name> <usb_id> [--serial <serial>] [usb_name]"
+            echo "Usage: $0 usb-auto <vm_name> <usb_id> [--serial <serial>|--port <port>] [usb_name]"
             echo "Sets up automatic USB passthrough (udev rule) so the device"
             echo "auto-attaches to the VM when plugged in."
             echo ""
             echo "Examples:"
             echo "  $0 usb-auto pico1 2e8a:000a --serial E661234"
+            echo "  $0 usb-auto jop-claude 1a86:7523 --port 1-2.1.3    # no-serial duplicate by port"
             echo "  $0 usb-auto pico 2e8a:0003              # RP2 Boot mode"
             echo "  $0 usb-auto jop-claude 09fb:6001 \"Altera Blaster\""
             echo "  $0 usb-auto jop-claude 0403:6010 \"Arrow USB Blaster\""
@@ -564,6 +566,8 @@ case "$ACTION" in
         fi
         if [ "$ARG4" = "--serial" ]; then
             run_playbook usb-auto -e "vm_name=$VM_NAME" -e "usb_id=$ARG3" -e "usb_serial=$5"
+        elif [ "$ARG4" = "--port" ]; then
+            run_playbook usb-auto -e "vm_name=$VM_NAME" -e "usb_id=$ARG3" -e "usb_port=$5"
         else
             USB_NAME="${*:4}"
             if [ -n "$USB_NAME" ]; then
@@ -575,18 +579,21 @@ case "$ACTION" in
         ;;
     usb-auto-remove)
         if [ -z "$VM_NAME" ] || [ -z "$ARG3" ]; then
-            echo "Usage: $0 usb-auto-remove <vm_name> <usb_id> [--serial <serial>]"
+            echo "Usage: $0 usb-auto-remove <vm_name> <usb_id> [--serial <serial>|--port <port>]"
             echo "Removes automatic USB passthrough for a device."
-            echo "Without --serial, removes all rules for that vendor:product on this VM."
+            echo "Without --serial/--port, removes all rules for that vendor:product on this VM."
             echo ""
             echo "Examples:"
             echo "  $0 usb-auto-remove pico1 2e8a:000a --serial E661234"
+            echo "  $0 usb-auto-remove jop-claude 1a86:7523 --port 1-2.1.3"
             echo "  $0 usb-auto-remove pico 2e8a:000a"
             echo "  $0 usb-auto-remove jop-claude 09fb:6001"
             exit 1
         fi
         if [ "$ARG4" = "--serial" ]; then
             run_playbook usb-auto-remove -e "vm_name=$VM_NAME" -e "usb_id=$ARG3" -e "usb_serial=$5"
+        elif [ "$ARG4" = "--port" ]; then
+            run_playbook usb-auto-remove -e "vm_name=$VM_NAME" -e "usb_id=$ARG3" -e "usb_port=$5"
         else
             run_playbook usb-auto-remove -e "vm_name=$VM_NAME" -e "usb_id=$ARG3"
         fi
@@ -1048,8 +1055,8 @@ case "$ACTION" in
         echo "  usb-detach [name] <usb_id> [usb_addr] [usb_name]  Detach USB device (default: all VMs)"
         echo "  usb-detach-all [name]  Detach all USB devices from VM (or all VMs)"
         echo "  usb-cleanup <name>    Remove stale USB entries (unplugged devices)"
-        echo "  usb-auto <name> <usb_id> [usb_name]  Auto-passthrough USB device to VM (udev)"
-        echo "  usb-auto-remove <name> <usb_id>      Remove USB auto-passthrough"
+        echo "  usb-auto <name> <usb_id> [--serial <s>|--port <p>] [name]  Auto-passthrough USB to VM"
+        echo "  usb-auto-remove <name> <usb_id> [--serial <s>|--port <p>]  Remove USB auto-passthrough"
         echo "  usb-auto-list                         List active auto-passthrough rules"
         echo "  usb-fix <name>        Fix stuck guest USB (reset xHCI controller)"
         echo "  install-blaster <name> [user]  Install Arrow USB Blaster support in VM"
@@ -1106,7 +1113,9 @@ case "$ACTION" in
         echo "  $0 usb-detach-all pico"
         echo "  $0 usb-auto pico1 2e8a:000a --serial E661234"
         echo "  $0 usb-auto jop-claude 09fb:6001 \"Altera Blaster\""
+        echo "  $0 usb-auto jop-claude 1a86:7523 --port 1-2.1.3"
         echo "  $0 usb-auto-remove pico1 2e8a:000a --serial E661234"
+        echo "  $0 usb-auto-remove jop-claude 1a86:7523 --port 1-2.1.3"
         echo "  $0 usb-auto-list"
         echo "  $0 install-gh jop01"
         echo "  $0 install-blaster jop"

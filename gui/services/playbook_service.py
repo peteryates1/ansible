@@ -17,24 +17,28 @@ class PlaybookService:
         return PlaybookWorker('share-dir', extra_vars)
 
     @staticmethod
-    def run_usb_auto(vm_name, usb_id, usb_name=None, usb_serial=None):
+    def run_usb_auto(vm_name, usb_id, usb_name=None, usb_serial=None, usb_port=None):
         extra_vars = {
             'vm_name': vm_name,
             'usb_id': usb_id,
         }
-        if usb_serial:
+        if usb_port:
+            extra_vars['usb_port'] = usb_port
+        elif usb_serial:
             extra_vars['usb_serial'] = usb_serial
         elif usb_name:
             extra_vars['usb_name'] = usb_name
         return PlaybookWorker('usb-auto', extra_vars)
 
     @staticmethod
-    def run_usb_auto_remove(vm_name, usb_id, usb_serial=None):
+    def run_usb_auto_remove(vm_name, usb_id, usb_serial=None, usb_port=None):
         extra_vars = {
             'vm_name': vm_name,
             'usb_id': usb_id,
         }
-        if usb_serial:
+        if usb_port:
+            extra_vars['usb_port'] = usb_port
+        elif usb_serial:
             extra_vars['usb_serial'] = usb_serial
         return PlaybookWorker('usb-auto-remove', extra_vars)
 

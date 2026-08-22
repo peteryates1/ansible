@@ -15,8 +15,10 @@ class USBDevice:
         self.manufacturer = manufacturer
         self.product = product
         self.serial = serial
+        self.port = ''            # sysfs port path, e.g. "1-2.1.3"
         self.assigned_vm = ''
-        self.assignment_mode = ''  # 'auto', 'live', or ''
+        self.assignment_mode = ''   # 'auto', 'live', or ''
+        self.assignment_port = ''   # port path used to match auto rule
 
     @property
     def usb_id(self):
@@ -83,10 +85,15 @@ class USBService:
         for dev in devices:
             # Check auto rules first
             rule_key = (dev.vendor_id, dev.product_id, dev.serial)
+            rule_key_port = (dev.vendor_id, dev.product_id, f'port:{dev.port}') if dev.port else None
             rule_key_no_serial = (dev.vendor_id, dev.product_id, '')
             if rule_key in auto_rules:
                 dev.assigned_vm = auto_rules[rule_key]
                 dev.assignment_mode = 'auto'
+            elif rule_key_port and rule_key_port in auto_rules:
+                dev.assigned_vm = auto_rules[rule_key_port]
+                dev.assignment_mode = 'auto'
+                dev.assignment_port = dev.port
             elif rule_key_no_serial in auto_rules:
                 dev.assigned_vm = auto_rules[rule_key_no_serial]
                 dev.assignment_mode = 'auto'
@@ -120,7 +127,7 @@ class USBService:
         except Exception:
             pass
 
-        # Get serial from udevadm
+        # Get serial and sysfs port path from udevadm
         try:
             result = subprocess.run(
                 ['udevadm', 'info', '--query=property', '--name', dev_path],
@@ -130,7 +137,10 @@ class USBService:
                 for line in result.stdout.splitlines():
                     if line.startswith('ID_SERIAL_SHORT='):
                         dev.serial = line.split('=', 1)[1].strip()
-                        break
+                    elif line.startswith('DEVPATH='):
+                        # DEVPATH=/devices/.../usb1/1-2/1-2.1.3 → port = "1-2.1.3"
+                        devpath = line.split('=', 1)[1].strip()
+                        dev.port = devpath.rstrip('/').rsplit('/', 1)[-1]
         except Exception:
             pass
 
@@ -141,11 +151,22 @@ class USBService:
         for fname in os.listdir(UDEV_RULES_DIR):
             if not fname.startswith(UDEV_RULE_PREFIX) or not fname.endswith('.rules'):
                 continue
-            # 90-vm-usb-<vm>-<vvvvpppp>[-<serial>].rules
+            # 90-vm-usb-<vm>-<vvvvpppp>[-port-<port_safe>|-<serial>].rules
             base = fname[:-len('.rules')]
             suffix = base[len(UDEV_RULE_PREFIX):]
 
-            # Try with serial: <vm>-<8hex>-<serial>
+            # Port-based: <vm>-<8hex>-port-<port_safe>
+            m = re.match(r'^(.*)-([0-9a-f]{8})-port-(.+)$', suffix)
+            if m:
+                vm_name = m.group(1)
+                devid = m.group(2)
+                port = m.group(3).replace('_', '.')
+                vendor = devid[:4]
+                product = devid[4:]
+                rules[(vendor, product, f'port:{port}')] = vm_name
+                continue
+
+            # Serial-based: <vm>-<8hex>-<serial>
             m = re.match(r'^(.*)-([0-9a-f]{8})-(.+)$', suffix)
             if m:
                 vm_name = m.group(1)

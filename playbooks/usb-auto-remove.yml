@@ -6,6 +6,7 @@
 #   ansible-playbook playbooks/usb-auto-remove.yml -e vm_name=pico -e usb_id=2e8a:0005
 #   ansible-playbook playbooks/usb-auto-remove.yml -e vm_name=jop-claude -e usb_id=09fb:6001
 #   ansible-playbook playbooks/usb-auto-remove.yml -e vm_name=pico1 -e usb_id=2e8a:000a -e usb_serial=E661234
+#   ansible-playbook playbooks/usb-auto-remove.yml -e vm_name=jop-claude -e usb_id=1a86:7523 -e usb_port=1-2.1.3
 
 - name: Remove USB auto-passthrough
   hosts: localhost
@@ -15,6 +16,7 @@
     requested_vm_name: "{{ vm_name | default('') }}"
     requested_usb_id: "{{ usb_id | default('') }}"
     requested_usb_serial: "{{ usb_serial | default('') }}"
+    requested_usb_port: "{{ usb_port | default('') }}"
     udev_rules_dir: /etc/udev/rules.d
 
   tasks:
@@ -39,7 +41,7 @@
     - name: Find matching udev rules
       find:
         paths: "{{ udev_rules_dir }}"
-        patterns: "90-vm-usb-{{ requested_vm_name }}-{{ usb_vendor }}{{ usb_product }}{{ '-' + requested_usb_serial if requested_usb_serial else '*' }}.rules"
+        patterns: "90-vm-usb-{{ requested_vm_name }}-{{ usb_vendor }}{{ usb_product }}{{ '-port-' + (requested_usb_port | replace('.', '_')) if requested_usb_port else ('-' + requested_usb_serial if requested_usb_serial else '*') }}.rules"
       register: matching_rules
 
     - name: Remove udev rules
@@ -61,6 +63,7 @@
         vendor="{{ usb_vendor }}"
         product="{{ usb_product }}"
         serial="{{ requested_usb_serial | default('') }}"
+        port="{{ requested_usb_port | default('') }}"
 
         state=$(virsh domstate "$vm" 2>/dev/null || true)
         if [ "$state" != "running" ]; then
@@ -88,6 +91,22 @@
             echo "device_not_present"
             exit 0
           fi
+          cat > "$xml" <<XMLEOF
+        <hostdev mode='subsystem' type='usb' managed='yes'>
+          <source>
+            <address bus='${bus}' device='${dev}'/>
+          </source>
+        </hostdev>
+        XMLEOF
+        elif [ -n "$port" ]; then
+          # Port-addressed devices use bus:device XML — find via sysfs port path
+          sysfs_dev="/sys/bus/usb/devices/${port}"
+          if [ ! -d "$sysfs_dev" ]; then
+            echo "device_not_present"
+            exit 0
+          fi
+          bus=$(cat "$sysfs_dev/busnum")
+          dev=$(cat "$sysfs_dev/devnum")
           cat > "$xml" <<XMLEOF
         <hostdev mode='subsystem' type='usb' managed='yes'>
           <source>

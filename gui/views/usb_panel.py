@@ -101,12 +101,15 @@ class USBPanel(QWidget):
         self._remove_btn.setEnabled(any_assigned)
 
     def _usb_disambig_for(self, dev):
-        """Return (usb_name, usb_serial) for disambiguation."""
+        """Return (usb_name, usb_serial, usb_port) for disambiguation."""
         if dev.serial:
-            return None, dev.serial
-        if dev.has_duplicate_id and dev.display_name != 'USB Device':
-            return dev.display_name, None
-        return None, None
+            return None, dev.serial, None
+        if dev.has_duplicate_id:
+            if dev.port:
+                return None, None, dev.port
+            if dev.display_name != 'USB Device':
+                return dev.display_name, None, None
+        return None, None, None
 
     def _run_op(self, title, worker):
         dialog = OperationDialog(title, worker, self)
@@ -150,17 +153,19 @@ class USBPanel(QWidget):
                     f"Removing auto rule for {dev.usb_id}",
                     PlaybookService.run_usb_auto_remove(
                         dev.assigned_vm, dev.usb_id,
-                        usb_serial=dev.serial or None
+                        usb_serial=dev.serial or None,
+                        usb_port=dev.assignment_port or None,
                     )
                 )
 
             # 3. Assign to new VM
-            name, serial = self._usb_disambig_for(dev)
+            name, serial, port = self._usb_disambig_for(dev)
             if is_auto:
                 self._run_op(
                     f"Auto-passthrough {dev.usb_id} to {new_vm}",
                     PlaybookService.run_usb_auto(
-                        new_vm, dev.usb_id, usb_name=name, usb_serial=serial
+                        new_vm, dev.usb_id, usb_name=name,
+                        usb_serial=serial, usb_port=port,
                     )
                 )
             else:
@@ -196,7 +201,8 @@ class USBPanel(QWidget):
                     f"Removing auto rule for {dev.usb_id}",
                     PlaybookService.run_usb_auto_remove(
                         dev.assigned_vm, dev.usb_id,
-                        usb_serial=dev.serial or None
+                        usb_serial=dev.serial or None,
+                        usb_port=dev.assignment_port or None,
                     )
                 )
 
@@ -269,12 +275,13 @@ class USBPanel(QWidget):
 
         vm_name = dialog.selected_vm
         for dev in devices:
-            name, serial = self._usb_disambig_for(dev)
+            name, serial, port = self._usb_disambig_for(dev)
             if dialog.is_auto:
                 self._run_op(
                     f"Auto-passthrough {dev.usb_id} to {vm_name}",
                     PlaybookService.run_usb_auto(
-                        vm_name, dev.usb_id, usb_name=name, usb_serial=serial
+                        vm_name, dev.usb_id, usb_name=name,
+                        usb_serial=serial, usb_port=port,
                     )
                 )
             else:
