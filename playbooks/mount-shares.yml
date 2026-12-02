@@ -159,50 +159,15 @@
     - name: Resolve VM IP
       shell: |
         set -euo pipefail
-
-        mac="$(virsh -c qemu:///system domiflist '{{ requested_vm_name }}' 2>/dev/null | awk 'NR > 2 && $5 ~ /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/ { print $5; exit }')"
-        ip=""
-
-        if [ -n "$mac" ]; then
-          ip="$(virsh -c qemu:///system net-dhcp-leases default 2>/dev/null | awk -v mac="$mac" '
-            BEGIN { IGNORECASE = 1 }
-            $0 ~ mac {
-              split($5, parts, "/")
-              print parts[1]
-              exit
-            }
-          ')"
-          if [ -z "$ip" ]; then
-            ip="$(virsh -c qemu:///system net-dumpxml default 2>/dev/null | awk -v mac="$mac" '
-              BEGIN { IGNORECASE = 1 }
-              $0 ~ mac && /ip=/ {
-                gsub(/.*ip=["\047]/, "")
-                gsub(/["\047].*/, "")
-                print
-                exit
-              }
-            ')"
-          fi
-        fi
-
-        if [ -z "$ip" ]; then
-          ip="$(virsh -c qemu:///system domifaddr '{{ requested_vm_name }}' 2>/dev/null | awk '
-            /ipv4/ {
-              split($4, parts, "/")
-              print parts[1]
-              exit
-            }
-          ')"
-        fi
-
-        echo "$ip"
+        . "{{ vm_ip_lib }}"
+        vm_ip_lookup "{{ requested_vm_name }}"
       args:
         executable: /bin/bash
       register: vm_ip
       changed_when: false
-      retries: 12
+      retries: 24
       delay: 5
-      until: vm_ip.stdout != ""
+      until: vm_ip.stdout | trim != ""
 
     - name: Resolve SSH identity arguments from host SSH config
       shell: |

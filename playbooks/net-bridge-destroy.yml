@@ -1,0 +1,130 @@
+---
+# Remove the host bridge and restore the uplink's original NetworkManager
+# profile, then undefine the libvirt bridged network.
+#
+# Usage:
+#   ansible-playbook playbooks/net-bridge-destroy.yml
+#   ansible-playbook playbooks/net-bridge-destroy.yml -e force=true
+#
+# Refuses to run while any VM is still attached to the bridged network, unless
+# force=true is given. Move VMs back first:
+#   ./vm net set <name> default
+
+- name: Destroy host bridge
+  hosts: localhost
+  become: true
+
+  tasks:
+    - name: Find VMs attached to the bridged network
+      shell: |
+        set -euo pipefail
+
+        net="{{ libvirt_bridge_network }}"
+        bridge="{{ host_bridge }}"
+
+        while IFS= read -r vm; do
+          [ -n "$vm" ] || continue
+          xml="$(virsh dumpxml --inactive "$vm" 2>/dev/null || true)"
+          if printf '%s\n' "$xml" | grep -q "network='${net}'" ||
+             printf '%s\n' "$xml" | grep -q "bridge='${bridge}'"; then
+            echo "$vm"
+          fi
+        done < <(virsh list --all --name)
+      args:
+        executable: /bin/bash
+      register: bridged_vms
+      changed_when: false
+
+    - name: Fail when VMs still use the bridged network
+      fail:
+        msg: >-
+          These VMs are still attached to '{{ libvirt_bridge_network }}':
+          {{ bridged_vms.stdout_lines | join(', ') }}.
+          Move them back with './vm net set <name> default', or pass -e force=true.
+      when:
+        - bridged_vms.stdout_lines | length > 0
+        - not (force | default(false) | bool)
+
+    - name: Undefine libvirt bridged network
+      shell: |
+        set -euo pipefail
+
+        net="{{ libvirt_bridge_network }}"
+        changed=no
+
+        if virsh net-info "$net" >/dev/null 2>&1; then
+          if virsh net-list --name | grep -qx "$net"; then
+            virsh net-destroy "$net" >/dev/null
+            changed=yes
+          fi
+          virsh net-undefine "$net" >/dev/null
+          changed=yes
+        fi
+
+        echo "changed:${changed}"
+      args:
+        executable: /bin/bash
+      register: libvirt_net
+      changed_when: "'changed:yes' in libvirt_net.stdout"
+
+    - name: Restore original profile and remove bridge
+      shell: |
+        set -euo pipefail
+
+        bridge="{{ host_bridge }}"
+        state_file="{{ bridge_state_dir }}/${bridge}.orig"
+        orig_con=""
+        slave_con=""
+        changed=no
+
+        # State written by net-bridge-create: uplink, orig_con, slave_con
+        if [ -f "$state_file" ]; then
+          orig_con="$(sed -n 's/^orig_con=//p' "$state_file")"
+          slave_con="$(sed -n 's/^slave_con=//p' "$state_file")"
+        fi
+
+        # Any bridge port profile, in case no state file was saved
+        if [ -z "$slave_con" ]; then
+          slave_con="$(nmcli -t -f NAME,TYPE con show | awk -F: -v b="$bridge" '$1 ~ "^" b "-port-" { print $1; exit }')"
+        fi
+
+        if [ -n "$slave_con" ] && nmcli -g connection.id con show "$slave_con" >/dev/null 2>&1; then
+          nmcli con down "$slave_con" >/dev/null 2>&1 || true
+          nmcli con delete "$slave_con" >/dev/null
+          changed=yes
+        fi
+
+        if nmcli -g connection.id con show "$bridge" >/dev/null 2>&1; then
+          nmcli con down "$bridge" >/dev/null 2>&1 || true
+          nmcli con delete "$bridge" >/dev/null
+          changed=yes
+        fi
+
+        if [ -n "$orig_con" ] && nmcli -g connection.id con show "$orig_con" >/dev/null 2>&1; then
+          nmcli con mod "$orig_con" connection.autoconnect yes
+          nmcli con up "$orig_con" >/dev/null
+          changed=yes
+        fi
+
+        echo "changed:${changed}"
+      args:
+        executable: /bin/bash
+      register: bridge_teardown
+      changed_when: "'changed:yes' in bridge_teardown.stdout"
+
+    - name: Remove saved bridge state
+      file:
+        path: "{{ bridge_state_dir }}/{{ host_bridge }}.orig"
+        state: absent
+
+    - name: Show host addresses after teardown
+      shell: ip -4 -o addr show | awk '{ print $2, $4 }'
+      register: host_addrs
+      changed_when: false
+
+    - name: Display teardown summary
+      debug:
+        msg: >-
+          Bridge {{ host_bridge }} removed, libvirt network
+          '{{ libvirt_bridge_network }}' undefined.
+          Host addresses now: {{ host_addrs.stdout_lines | join(', ') }}

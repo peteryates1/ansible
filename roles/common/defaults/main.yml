@@ -5,6 +5,10 @@ vm_memory: 8192
 vm_vcpus: 4
 vm_disk_size: "32G"
 
+# Network attachment: 'default' (libvirt NAT) or 'bridged' (host bridge, VM
+# gets a LAN address). Overridden from the inventory and the command line.
+vm_network: "default"
+
 # Additional users (list of dicts with name, shell, sudo keys)
 extra_users: []
 

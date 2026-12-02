@@ -1,0 +1,394 @@
+---
+# Move an existing VM between the libvirt NAT network and the host bridge.
+#
+# Usage:
+#   ansible-playbook playbooks/vm-network.yml -e vm_name=jop-claude -e vm_network=bridged
+#   ansible-playbook playbooks/vm-network.yml -e vm_name=jop-claude -e vm_network=default
+#
+# Keeps the VM's MAC address and PCI slot, so the guest keeps its interface
+# name and simply re-runs DHCP on the new segment. The VM is shut down for the
+# change and started again afterwards; fstab-backed shares remount on boot.
+#
+# Before switching, the guest gets qemu-guest-agent (the only reliable way to
+# read a bridged VM's address from the host) and, when moving onto the bridge,
+# an RDP firewall rule for the LAN subnet.
+
+- name: Plan VM network change
+  hosts: localhost
+  become: true
+
+  vars:
+    requested_vm_name: "{{ vm_name | default('') }}"
+    requested_mode: "{{ vm_network | default('') }}"
+    requested_host_ssh_user: "{{ host_ssh_user | default(lookup('env', 'SUDO_USER') | default(lookup('env', 'USER'), true)) }}"
+
+  tasks:
+    - name: Validate inputs
+      fail:
+        msg: >-
+          Usage: ansible-playbook playbooks/vm-network.yml
+          -e vm_name=<name> -e vm_network=<default|bridged>
+      when: requested_vm_name == '' or requested_mode == ''
+
+    - name: Validate network mode
+      fail:
+        msg: "Invalid vm_network '{{ requested_mode }}'. Use 'default' (libvirt NAT) or 'bridged'."
+      when: requested_mode not in ['default', 'bridged']
+
+    - name: Check VM existence
+      command: virsh list --all --name
+      register: vm_list
+      changed_when: false
+
+    - name: Fail when VM does not exist
+      fail:
+        msg: "VM '{{ requested_vm_name }}' does not exist."
+      when: requested_vm_name not in vm_list.stdout_lines
+
+    - name: Resolve target libvirt network
+      set_fact:
+        target_vm: "{{ requested_vm_name }}"
+        target_mode: "{{ requested_mode }}"
+        target_network: "{{ libvirt_bridge_network if requested_mode == 'bridged' else 'default' }}"
+
+    - name: Check target libvirt network is active
+      shell: virsh net-list --name
+      register: active_nets
+      changed_when: false
+
+    - name: Fail when target network is not available
+      fail:
+        msg: >-
+          libvirt network '{{ target_network }}' is not active.
+          {% if target_mode == 'bridged' %}
+          Create the host bridge first: ./vm net bridge-create
+          {% else %}
+          Start it with: virsh net-start {{ target_network }}
+          {% endif %}
+      when: target_network not in active_nets.stdout_lines
+
+    - name: Read current interface attachment
+      shell: |
+        set -euo pipefail
+        . "{{ vm_net_lib }}"
+
+        vm_net_attachment "{{ target_vm }}"
+      args:
+        executable: /bin/bash
+      register: current_iface
+      changed_when: false
+
+    - name: Set current attachment facts
+      set_fact:
+        current_iface_type: "{{ (current_iface.stdout | trim).split('|')[0] }}"
+        current_iface_source: "{{ (current_iface.stdout | trim).split('|')[1] }}"
+        current_iface_mac: "{{ (current_iface.stdout | trim).split('|')[2] }}"
+
+    - name: Fail when the VM has no usable interface
+      fail:
+        msg: "VM '{{ target_vm }}' has no network interface with a MAC address to move."
+      when: current_iface_mac == '-'
+
+    - name: Decide whether a change is needed
+      set_fact:
+        network_change_needed: >-
+          {{ not (current_iface_type == 'network' and current_iface_source == target_network) }}
+
+    - name: Report no-op
+      debug:
+        msg: "VM {{ target_vm }} is already attached to libvirt network '{{ target_network }}'."
+      when: not (network_change_needed | bool)
+
+    - name: Display planned change
+      debug:
+        msg: >-
+          Moving {{ target_vm }} from {{ current_iface_type }}/{{ current_iface_source }}
+          to network/{{ target_network }} (MAC {{ current_iface_mac }} preserved)
+      when: network_change_needed | bool
+
+    - name: Determine LAN subnet behind the bridge
+      shell: |
+        set -euo pipefail
+
+        cidr="$(ip -4 -o addr show "{{ host_bridge }}" 2>/dev/null | awk '{ print $4; exit }')"
+        if [ -z "$cidr" ]; then
+          exit 0
+        fi
+        python3 -c 'import ipaddress, sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$cidr"
+      args:
+        executable: /bin/bash
+      register: lan_subnet
+      changed_when: false
+      when:
+        - network_change_needed | bool
+        - target_mode == 'bridged'
+
+    - name: Check VM run state
+      command: virsh domstate {{ target_vm | quote }}
+      register: vm_state
+      changed_when: false
+
+    - name: Resolve current VM IP for guest preparation
+      shell: |
+        set -euo pipefail
+        . "{{ vm_ip_lib }}"
+        vm_ip_lookup "{{ target_vm }}" "{{ current_iface_mac }}"
+      args:
+        executable: /bin/bash
+      register: pre_switch_ip
+      changed_when: false
+      when:
+        - network_change_needed | bool
+        - "'running' in vm_state.stdout"
+
+    - name: Resolve SSH identity arguments from host SSH config
+      shell: |
+        set -euo pipefail
+
+        ssh_config="/home/{{ requested_host_ssh_user }}/.ssh/config"
+        if [ -f "$ssh_config" ]; then
+          identity_lines="$(ssh -F "$ssh_config" -G "{{ pre_switch_ip.stdout | trim }}" 2>/dev/null | awk '/^identityfile / { print $2 }')"
+        else
+          identity_lines="$(ssh -G "{{ pre_switch_ip.stdout | trim }}" 2>/dev/null | awk '/^identityfile / { print $2 }')"
+        fi
+
+        printf '%s\n' "$identity_lines" \
+          | sed "s#^~/#/home/{{ requested_host_ssh_user }}/#" \
+          | awk 'NF && !seen[$0]++ { print }' \
+          | while IFS= read -r key; do
+              [ -f "$key" ] || continue
+              case "$key" in
+                *.pub) continue ;;
+              esac
+              printf -- "-o IdentityFile=%s " "$key"
+            done
+      args:
+        executable: /bin/bash
+      register: resolved_identity_args
+      changed_when: false
+      when:
+        - network_change_needed | bool
+        - pre_switch_ip.stdout | default('') | trim != ''
+
+    - name: Add dynamic SSH target host for guest preparation
+      add_host:
+        name: vm_network_target
+        groups: vm_network_targets
+        ansible_host: "{{ pre_switch_ip.stdout | trim }}"
+        ansible_user: "{{ vm_user | default('peter') }}"
+        ansible_ssh_common_args: >-
+          {{
+            ((resolved_identity_args.stdout | trim) ~ ' ')
+            if (resolved_identity_args.stdout | default('') | trim) != ''
+            else ''
+          }}-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+        prep_mode: "{{ target_mode }}"
+        prep_lan_subnet: "{{ lan_subnet.stdout | default('') | trim }}"
+      when:
+        - network_change_needed | bool
+        - pre_switch_ip.stdout | default('') | trim != ''
+
+- name: Prepare guest for the new network
+  hosts: vm_network_targets
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Wait for SSH
+      wait_for_connection:
+        timeout: 120
+
+    # The agent is how the host reads a bridged VM's address. Best effort: if
+    # the guest cannot reach its mirrors, IP discovery falls back to ARP -- but
+    # that failure is still reported below, instead of passing silently.
+    - name: Install qemu-guest-agent
+      apt:
+        name: qemu-guest-agent
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      register: guest_agent_install
+      retries: 3
+      delay: 10
+      until: guest_agent_install is success
+      ignore_errors: true
+
+    # Statically/socket-activated unit: it has no [Install] section, so
+    # 'enabled: true' is a no-op warning, not a failure. Only start it.
+    - name: Start qemu-guest-agent
+      systemd:
+        name: qemu-guest-agent
+        state: started
+      register: guest_agent_start
+      ignore_errors: true
+      when: guest_agent_install is success
+
+    - name: Warn when qemu-guest-agent could not be installed
+      debug:
+        msg: >-
+          Could not install/start qemu-guest-agent on {{ requested_vm_name }}
+          ({{ (guest_agent_install.msg | default('')) or (guest_agent_start.msg | default('install failed')) }}).
+          IP discovery will fall back to the host's ARP cache, which only
+          populates once the VM has sent traffic the host can observe.
+      when: (guest_agent_install is failed) or (guest_agent_start is defined and guest_agent_start is failed)
+
+    - name: Allow RDP from the LAN subnet
+      shell: |
+        set -euo pipefail
+
+        if ! command -v ufw >/dev/null 2>&1; then
+          echo "no_ufw"
+          exit 0
+        fi
+        if ! systemctl is-enabled xrdp >/dev/null 2>&1; then
+          echo "no_xrdp"
+          exit 0
+        fi
+        if ufw status | grep -q "3389.*{{ prep_lan_subnet }}"; then
+          echo "already_allowed"
+          exit 0
+        fi
+        ufw allow from "{{ prep_lan_subnet }}" to any port 3389 proto tcp
+        echo "allowed:{{ prep_lan_subnet }}"
+      args:
+        executable: /bin/bash
+      register: rdp_rule
+      changed_when: "'allowed:' in rdp_rule.stdout"
+      when:
+        - prep_mode == 'bridged'
+        - prep_lan_subnet != ''
+
+- name: Switch VM network and restart
+  hosts: localhost
+  become: true
+
+  tasks:
+    - name: Apply the new network attachment
+      shell: |
+        set -euo pipefail
+
+        vm="{{ target_vm }}"
+        net="{{ target_network }}"
+        tmp="$(mktemp)"
+        trap 'rm -f "$tmp"' EXIT
+
+        was_running=no
+        if virsh domstate "$vm" | grep -q running; then
+          was_running=yes
+          virsh shutdown "$vm" >/dev/null
+          for _ in $(seq 1 60); do
+            if ! virsh domstate "$vm" | grep -q running; then
+              break
+            fi
+            sleep 2
+          done
+          if virsh domstate "$vm" | grep -q running; then
+            virsh destroy "$vm" >/dev/null
+          fi
+        fi
+
+        virsh dumpxml --inactive "$vm" > "$tmp"
+        previous="$(python3 "{{ vm_set_network_bin }}" "$tmp" network "$net")"
+        virsh define "$tmp" >/dev/null
+
+        echo "switched:${previous}:running=${was_running}"
+      args:
+        executable: /bin/bash
+      register: switch_result
+      changed_when: "'switched:' in switch_result.stdout"
+      when: network_change_needed | bool
+
+    - name: Remove the stale NAT DHCP reservation
+      shell: |
+        set -euo pipefail
+
+        mac="{{ current_iface_mac }}"
+
+        reservation="$(virsh net-dumpxml default | grep -i "$mac" || true)"
+        if [ -z "$reservation" ]; then
+          echo "no_reservation"
+          exit 0
+        fi
+
+        host_xml="$(printf '%s\n' "$reservation" | sed 's/^[[:space:]]*//' | head -1)"
+        virsh net-update default delete ip-dhcp-host "$host_xml" --live --config
+        echo "removed:${mac}"
+      args:
+        executable: /bin/bash
+      register: dhcp_cleanup
+      changed_when: "'removed:' in dhcp_cleanup.stdout"
+      when:
+        - network_change_needed | bool
+        - target_mode == 'bridged'
+
+    - name: Start VM
+      command: virsh start {{ target_vm | quote }}
+      when:
+        - network_change_needed | bool
+        - "'running=yes' in (switch_result.stdout | default(''))"
+
+    - name: Wait for VM to boot
+      pause:
+        seconds: 15
+      when:
+        - network_change_needed | bool
+        - "'running=yes' in (switch_result.stdout | default(''))"
+
+    - name: Resolve new VM IP
+      shell: |
+        set -euo pipefail
+        . "{{ vm_ip_lib }}"
+        vm_ip_lookup "{{ target_vm }}" "{{ current_iface_mac }}"
+      args:
+        executable: /bin/bash
+      register: post_switch_ip
+      changed_when: false
+      retries: 24
+      delay: 5
+      until: post_switch_ip.stdout | trim != ''
+      failed_when: false
+      when:
+        - network_change_needed | bool
+        - "'running=yes' in (switch_result.stdout | default(''))"
+
+    - name: Add static DHCP reservation on the NAT network
+      shell: |
+        set -euo pipefail
+
+        mac="{{ current_iface_mac }}"
+        ip="{{ post_switch_ip.stdout | default('') | trim }}"
+
+        if [ -z "$ip" ]; then
+          echo "no_ip"
+          exit 0
+        fi
+
+        existing="$(virsh net-dumpxml default | grep -i "$mac" || true)"
+        if [ -n "$existing" ]; then
+          echo "already_reserved"
+          exit 0
+        fi
+
+        virsh net-update default add ip-dhcp-host \
+          "<host mac='${mac}' name='{{ target_vm }}' ip='${ip}'/>" \
+          --live --config
+        echo "reserved:${mac}:${ip}"
+      args:
+        executable: /bin/bash
+      register: dhcp_reservation
+      changed_when: "'reserved:' in dhcp_reservation.stdout"
+      when:
+        - network_change_needed | bool
+        - target_mode == 'default'
+
+    - name: Display result
+      debug:
+        msg: |
+          VM {{ target_vm }} is now on libvirt network '{{ target_network }}' ({{ target_mode }}).
+          MAC: {{ current_iface_mac }}
+          IP:  {{ post_switch_ip.stdout | default('') | trim | default('(not yet known)', true) }}
+          {% if target_mode == 'bridged' %}
+          The VM is on the LAN and reachable from other hosts. SSH is key-only;
+          RDP (if present) is restricted to {{ lan_subnet.stdout | default('') | trim | default('the LAN', true) }}.
+          {% endif %}
+      when: network_change_needed | bool

@@ -5,6 +5,7 @@
 #   ./vm create git01 git               # Create Git Server VM
 #   ./vm create jop01 jop-dev           # Create JOP FPGA dev VM (auto-runs setup)
 #   ./vm create jop02 jop-dev 16384 8   # Override: 16G RAM, 8 vCPUs
+#   ./vm create jop03 jop-dev --bridged # Create on the LAN instead of libvirt NAT
 #   ./vm destroy claude01           # Destroy VM
 #   ./vm start claude01             # Start VM
 #   ./vm stop claude01              # Stop VM
@@ -51,6 +52,12 @@
 #   ./vm mount-shares jop01          # Restart VM and mount all attached shares
 #   ./vm setup jop01 jop-dev         # Run post-creation setup (share dirs, install toolchains)
 #   ./vm gui                         # Launch graphical VM manager
+#   ./vm net status                  # Show bridge, libvirt networks, per-VM attachment
+#   ./vm net bridge-create           # Create host bridge br0 over the wired uplink
+#   ./vm net bridge-create enp3s0    # Bridge a specific interface
+#   ./vm net bridge-destroy          # Remove the bridge, restore the original profile
+#   ./vm net set jop-claude bridged  # Move an existing VM onto the LAN
+#   ./vm net set jop-claude default  # Move it back to libvirt NAT
 #   ./vm mirror add https://github.com/jop-devel/jop.git      # Clone a repo to /srv/git
 #   ./vm mirror list                                           # List all repos
 #   ./vm mirror sync [repo]                                    # Pull updates for all or one repo
@@ -208,46 +215,11 @@ sort -u "$pair_file"
 SCRIPT
 }
 
+# Shared IP discovery, handles both NAT and bridged VMs
+. "$(dirname "$0")/lib/vm-ip.sh"
+
 get_vm_ip() {
-    local vm_name="$1"
-    local mac ip
-
-    mac=$(virsh -c qemu:///system domiflist "$vm_name" 2>/dev/null | awk 'NR > 2 && $5 ~ /^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/ { print $5; exit }')
-    if [ -n "$mac" ]; then
-        # Try DHCP leases first
-        ip=$(virsh -c qemu:///system net-dhcp-leases default 2>/dev/null | awk -v mac="$mac" '
-            BEGIN { IGNORECASE = 1 }
-            $0 ~ mac {
-                split($5, parts, "/")
-                print parts[1]
-                exit
-            }
-        ')
-        # Try static DHCP reservations in network XML
-        if [ -z "$ip" ]; then
-            ip=$(virsh -c qemu:///system net-dumpxml default 2>/dev/null | awk -v mac="$mac" '
-                BEGIN { IGNORECASE = 1 }
-                $0 ~ mac && /ip=/ {
-                    gsub(/.*ip=["\047]/, "")
-                    gsub(/["\047].*/, "")
-                    print
-                    exit
-                }
-            ')
-        fi
-    fi
-
-    if [ -z "$ip" ]; then
-        ip=$(virsh -c qemu:///system domifaddr "$vm_name" 2>/dev/null | awk '
-            /ipv4/ {
-                split($4, parts, "/")
-                print parts[1]
-                exit
-            }
-        ')
-    fi
-
-    echo "$ip"
+    vm_ip_lookup "$1"
 }
 
 vm_role_types() {
@@ -311,28 +283,57 @@ case "$ACTION" in
         esac
         ;;
     create)
-        if [ -z "$VM_NAME" ] || [ -z "$ARG3" ]; then
-            echo "Usage: $0 create <vm_name> <type> [memory_mb] [vcpus]"
+        # Network flags may appear anywhere; everything else stays positional
+        CREATE_NETWORK=""
+        CREATE_POS=()
+        for arg in "${@:2}"; do
+            case "$arg" in
+                --bridged)
+                    CREATE_NETWORK="bridged"
+                    ;;
+                --nat|--default)
+                    CREATE_NETWORK="default"
+                    ;;
+                --network=*)
+                    CREATE_NETWORK="${arg#--network=}"
+                    ;;
+                *)
+                    CREATE_POS+=("$arg")
+                    ;;
+            esac
+        done
+        VM_NAME="${CREATE_POS[0]:-}"
+        CREATE_TYPE="${CREATE_POS[1]:-}"
+        CREATE_MEM="${CREATE_POS[2]:-}"
+        CREATE_CPU="${CREATE_POS[3]:-}"
+
+        if [ -z "$VM_NAME" ] || [ -z "$CREATE_TYPE" ]; then
+            echo "Usage: $0 create <vm_name> <type> [memory_mb] [vcpus] [--bridged|--nat]"
             echo "Types: $(vm_role_types)"
             echo "Memory/vCPUs override role defaults (e.g. 8192 4, 16384 8)"
+            echo "Network: --nat (default, libvirt NAT) or --bridged (address from LAN DHCP)"
             echo ""
             echo "Examples:"
-            echo "  $0 create jop01 jop-dev            # Role defaults"
+            echo "  $0 create jop01 jop-dev            # Role defaults, NAT"
             echo "  $0 create jop02 jop-dev 16384 8    # 16G RAM, 8 vCPUs"
+            echo "  $0 create jop03 jop-dev --bridged  # On the LAN via $0 net bridge-create"
             exit 1
         fi
         CREATE_EXTRA_ARGS=""
-        if [ -n "$ARG4" ]; then
-            CREATE_EXTRA_ARGS="$CREATE_EXTRA_ARGS -e vm_memory=$ARG4"
+        if [ -n "$CREATE_MEM" ]; then
+            CREATE_EXTRA_ARGS="$CREATE_EXTRA_ARGS -e vm_memory=$CREATE_MEM"
         fi
-        if [ -n "${5:-}" ]; then
-            CREATE_EXTRA_ARGS="$CREATE_EXTRA_ARGS -e vm_vcpus=${5}"
+        if [ -n "$CREATE_CPU" ]; then
+            CREATE_EXTRA_ARGS="$CREATE_EXTRA_ARGS -e vm_vcpus=$CREATE_CPU"
         fi
-        run_playbook create -e "vm_name=$VM_NAME" -e "vm_role=$ARG3" $CREATE_EXTRA_ARGS
+        if [ -n "$CREATE_NETWORK" ]; then
+            CREATE_EXTRA_ARGS="$CREATE_EXTRA_ARGS -e vm_network=$CREATE_NETWORK"
+        fi
+        run_playbook create -e "vm_name=$VM_NAME" -e "vm_role=$CREATE_TYPE" $CREATE_EXTRA_ARGS
         # Run post-creation setup for types that need it
-        case "$ARG3" in
+        case "$CREATE_TYPE" in
             jop-dev)
-                "$0" setup "$VM_NAME" "$ARG3"
+                "$0" setup "$VM_NAME" "$CREATE_TYPE"
                 ;;
         esac
         ;;
@@ -990,6 +991,46 @@ case "$ACTION" in
                 ;;
         esac
         ;;
+    net)
+        NET_ACTION="${VM_NAME:-status}"
+        case "$NET_ACTION" in
+            status)
+                run_playbook net-status
+                ;;
+            bridge-create)
+                NET_CREATE_ARGS=""
+                if [ -n "$ARG3" ]; then
+                    NET_CREATE_ARGS="-e bridge_uplink=$ARG3"
+                fi
+                run_playbook net-bridge-create $NET_CREATE_ARGS
+                ;;
+            bridge-destroy)
+                NET_DESTROY_ARGS=""
+                if [ "$ARG3" = "--force" ]; then
+                    NET_DESTROY_ARGS="-e force=true"
+                fi
+                run_playbook net-bridge-destroy $NET_DESTROY_ARGS
+                ;;
+            set)
+                if [ -z "$ARG3" ] || [ -z "$ARG4" ]; then
+                    echo "Usage: $0 net set <vm_name> <default|bridged>"
+                    exit 1
+                fi
+                run_playbook vm-network -e "vm_name=$ARG3" -e "vm_network=$ARG4"
+                ;;
+            *)
+                echo "Network subcommands:"
+                echo "  $0 net status                     Show bridge, libvirt networks, per-VM attachment"
+                echo "  $0 net bridge-create [uplink]     Create the host bridge (autodetects the wired uplink)"
+                echo "  $0 net bridge-destroy [--force]   Remove the bridge and restore the original profile"
+                echo "  $0 net set <vm> <default|bridged> Move an existing VM between NAT and the bridge"
+                echo ""
+                echo "The bridge adopts the uplink's address, so the host keeps its IP."
+                echo "Bridged VMs get an address from the LAN DHCP server instead of libvirt."
+                exit 1
+                ;;
+        esac
+        ;;
     gui)
         exec python3 "$(dirname "$0")/gui/main.py"
         ;;
@@ -1040,7 +1081,7 @@ case "$ACTION" in
         echo "Usage: $0 <command> [args]"
         echo ""
         echo "VM Commands:"
-        echo "  create <name> <type> [mem] [cpu]  Create a VM (types: $(vm_role_types))"
+        echo "  create <name> <type> [mem] [cpu] [--bridged]  Create a VM (types: $(vm_role_types))"
         echo "  destroy <name>         Destroy a VM and clean up files"
         echo "  start <name>           Start a VM"
         echo "  stop <name>            Stop a VM (graceful shutdown)"
@@ -1075,6 +1116,16 @@ case "$ACTION" in
         echo "  setup <name> <type>        Run post-creation setup (types: jop-dev)"
         echo "  gui                        Launch graphical VM manager"
         echo ""
+        echo "Network Commands:"
+        echo "  net status                 Show bridge, libvirt networks, per-VM attachment"
+        echo "  net bridge-create [uplink] Create the host bridge (autodetects the wired uplink)"
+        echo "  net bridge-destroy [--force]  Remove the bridge, restore the original profile"
+        echo "  net set <name> <default|bridged>  Move an existing VM between NAT and the bridge"
+        echo ""
+        echo "Networking Modes:"
+        echo "  default  libvirt NAT (192.168.122.0/24), reachable from the host only"
+        echo "  bridged  host bridge, VM gets a LAN address and is reachable from other hosts"
+        echo ""
         echo "Mirror Commands:"
         echo "  mirror add <git-url>   Clone a repo to /srv/git"
         echo "  mirror list            List all repos"
@@ -1096,6 +1147,10 @@ case "$ACTION" in
         echo "Examples:"
         echo "  $0 create common01 common"
         echo "  $0 create jop01 jop-dev"
+        echo "  $0 create jop03 jop-dev --bridged"
+        echo "  $0 net bridge-create"
+        echo "  $0 net set jop-claude bridged"
+        echo "  $0 net status"
         echo "  $0 create git01 git"
         echo "  $0 ip claude01"
         echo "  $0 ssh claude01"

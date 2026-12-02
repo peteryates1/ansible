@@ -1,5 +1,7 @@
 ---
-# Get VM IP using multiple methods
+# Get VM IP, with the diagnostics behind each lookup method
+# Usage:
+#   ansible-playbook playbooks/get-vm-ip.yml -e vm_name=<name>
 - name: Get VM IP
   hosts: localhost
   become: true
@@ -13,36 +15,72 @@
         msg: "Usage: ansible-playbook playbooks/get-vm-ip.yml -e vm_name=<name>"
       when: vm_name == ''
 
-    - name: Get VM MAC address
-      shell: virsh domiflist {{ vm_name | quote }} | awk '/vnet/ {print $5}'
-      register: vm_mac
+    - name: Get VM network attachment
+      shell: |
+        set -euo pipefail
+        . "{{ vm_net_lib }}"
+        vm_net_attachment "{{ vm_name }}"
+      args:
+        executable: /bin/bash
+      register: vm_attachment
       changed_when: false
 
-    - name: Display MAC
+    - name: Display attachment
       debug:
-        msg: "VM {{ vm_name }} MAC: {{ vm_mac.stdout }}"
+        msg: "VM {{ vm_name }} attachment (type|source|mac): {{ vm_attachment.stdout | trim }}"
 
-    - name: Get all DHCP leases
-      command: virsh net-dhcp-leases default
+    - name: Get DHCP leases from all libvirt networks
+      shell: |
+        set -euo pipefail
+
+        for net in $(virsh net-list --name); do
+          echo "--- ${net} ---"
+          virsh net-dhcp-leases "$net" 2>&1 || true
+        done
+      args:
+        executable: /bin/bash
       register: dhcp_leases
       changed_when: false
 
-    - name: Display all leases
+    - name: Display leases
       debug:
         msg: "{{ dhcp_leases.stdout_lines }}"
 
-    - name: Find VM IP from DHCP leases by MAC
-      shell: virsh net-dhcp-leases default | grep -i {{ vm_mac.stdout | quote }} | awk '{print $5}' | cut -d'/' -f1
-      register: vm_ip_from_dhcp
+    - name: Query the guest agent
+      command: virsh domifaddr {{ vm_name | quote }} --source agent
+      register: agent_addrs
       changed_when: false
-      when: vm_mac.stdout != ""
+      failed_when: false
+
+    - name: Display guest agent addresses
+      debug:
+        msg: "{{ agent_addrs.stdout_lines if agent_addrs.rc == 0 else ['guest agent not available: ' ~ (agent_addrs.stderr | trim)] }}"
+
+    - name: Query the host ARP cache
+      command: virsh domifaddr {{ vm_name | quote }} --source arp
+      register: arp_addrs
+      changed_when: false
+      failed_when: false
+
+    - name: Display ARP addresses
+      debug:
+        msg: "{{ arp_addrs.stdout_lines if arp_addrs.rc == 0 else ['no ARP entries: ' ~ (arp_addrs.stderr | trim)] }}"
+
+    - name: Resolve VM IP
+      shell: |
+        set -euo pipefail
+        . "{{ vm_ip_lib }}"
+        vm_ip_lookup "{{ vm_name }}"
+      args:
+        executable: /bin/bash
+      register: vm_ip
+      changed_when: false
 
     - name: Display VM IP
       debug:
-        msg: "VM {{ vm_name }} IP: {{ vm_ip_from_dhcp.stdout }}"
-      when: vm_ip_from_dhcp.stdout is defined and vm_ip_from_dhcp.stdout != ""
-
-    - name: No IP found
-      debug:
-        msg: "No IP found for {{ vm_name }}"
-      when: vm_ip_from_dhcp.stdout is not defined or vm_ip_from_dhcp.stdout == ""
+        msg: >-
+          {{
+            ('VM ' ~ vm_name ~ ' IP: ' ~ (vm_ip.stdout | trim))
+            if (vm_ip.stdout | trim) != ''
+            else ('No IP found for ' ~ vm_name)
+          }}

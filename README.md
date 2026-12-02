@@ -6,6 +6,7 @@ It supports:
 - Creating reusable Debian-based templates with security hardening.
 - Creating VMs from templates for role types: `common`, `git`, `mate`, `jop-dev`.
 - VM lifecycle operations (`start`, `stop`, `status`, `destroy`, `list`, `ip`, `ssh`).
+- Bridged or NAT networking, switchable per VM.
 - Sharing host directories into VMs via virtiofs/9p.
 - USB device attach/detach and auto-passthrough (udev) for FPGA and serial workflows.
 - Git mirror management for shared reference repos.
@@ -18,12 +19,14 @@ It supports:
 - `inventory/hosts.yml`: shared defaults (VM storage paths, default `vm_user`, etc.).
 - `playbooks/`: task entry points (create, template-create, usb-attach, install-quartus, ...).
 - `roles/`: role-specific cloud-init customizations and defaults.
+- `lib/`: shell and Python helpers shared by the wrapper and the playbooks.
 
 ## Prerequisites
 
 Host requirements:
 - Linux host with KVM/libvirt working (`virsh` against `qemu:///system`).
 - Default libvirt network available (`default`).
+- NetworkManager, if you want bridged networking (`./vm net bridge-create`).
 - `sudo` access.
 
 Tools expected by playbooks/scripts:
@@ -92,7 +95,7 @@ newgrp libvirt
 
 ```bash
 ./vm help
-./vm create <name> <type> [memory_mb] [vcpus]
+./vm create <name> <type> [memory_mb] [vcpus] [--bridged|--nat]
 ./vm destroy <name>
 ./vm start <name>
 ./vm stop <name>
@@ -101,6 +104,17 @@ newgrp libvirt
 ./vm list
 ./vm ssh <name> [user]
 ./vm copy-key <src_vm> <dest_vm> [src_user] [dest_user]
+```
+
+Networking:
+
+```bash
+./vm net status                      # Bridge state, libvirt networks, per-VM attachment
+./vm net bridge-create               # Create the host bridge over the wired uplink
+./vm net bridge-create enp3s0        # Bridge a specific interface
+./vm net bridge-destroy              # Remove the bridge, restore the original profile
+./vm net set <name> bridged          # Move an existing VM onto the LAN
+./vm net set <name> default          # Move it back to libvirt NAT
 ```
 
 Template management:
@@ -183,10 +197,65 @@ Prerequisites on host:
 - `/var/lib/libvirt/shared/libpng12-0_1.2.54-1ubuntu1.1_amd64.deb`
 - `/var/lib/libvirt/shared/Arrow_USB_Programmer_2.5.1_linux64/`
 
+## Networking
+
+VMs attach to one of two networks:
+
+| Mode | libvirt network | Address | Reachable from |
+| --- | --- | --- | --- |
+| `default` | `default` (NAT) | 192.168.122.0/24, libvirt dnsmasq | the host only |
+| `bridged` | `bridged` (bridge `br0`) | the LAN's DHCP server | anything on the LAN |
+
+NAT is the default. Bridged networking needs a host bridge first:
+
+```bash
+./vm net bridge-create
+```
+
+This creates `br0` with NetworkManager, enslaves the wired interface carrying the
+default route, and moves that interface's IPv4 configuration and MAC onto the
+bridge — so the host keeps its address. The original connection profile is kept
+with autoconnect disabled, and `./vm net bridge-destroy` restores it. Wireless
+interfaces cannot be bridged; pass a wired one explicitly if autodetection picks
+the wrong link.
+
+It then defines a libvirt network named `bridged` that forwards to `br0`, so
+`virsh`, the GUI, and the playbooks all see bridged VMs the same way as NAT ones.
+
+Create a VM on the bridge, or move an existing one:
+
+```bash
+./vm create jop03 jop-dev --bridged
+./vm net set jop-claude bridged
+```
+
+`./vm net set` keeps the VM's MAC address and PCI slot, so the guest keeps its
+interface name and just re-runs DHCP on the new segment. The VM is shut down for
+the change and restarted afterwards; fstab-backed shares remount on boot. Before
+switching it installs `qemu-guest-agent` in the guest and, for desktop roles,
+allows RDP from the LAN subnet (the templates scope that rule to the libvirt NAT
+subnet).
+
+Bridged VMs have no libvirt DHCP lease, so their address is read from
+`qemu-guest-agent` and, failing that, the host's ARP cache. `qemu-guest-agent`
+is part of the hardened base template; VMs built before it was added get it from
+`./vm net set`.
+
+Things to know when bridging:
+
+- The VM is exposed to the whole LAN. SSH stays key-only and `ufw` still denies
+  everything else by default, but it is no longer behind libvirt's NAT.
+- Static DHCP reservations are a libvirt-NAT feature. On the bridge, reserve the
+  address on the router if you need it to be stable; the MAC does not change.
+- If docker loads `br_netfilter` and leaves the iptables `FORWARD` policy at
+  `DROP`, bridged frames can be dropped. `./vm net bridge-create` warns when it
+  sees that, and `./vm net status` flags it.
+
 ## Configuration notes
 
 - Memory and vCPU defaults are set per role in `roles/<type>/vars/main.yml` and can be overridden at create time.
-- Global defaults live in `inventory/hosts.yml`.
+- Global defaults live in `inventory/hosts.yml`, including `vm_network`,
+  `host_bridge`, `libvirt_bridge_network`, and `bridge_uplink`.
 - Template types are auto-discovered from subdirectories under `roles/`.
 - Cloud-init guest user naming is defined in:
   - `roles/common/templates/user-data.yml.j2`
@@ -205,5 +274,10 @@ ansible-playbook playbooks/usb-attach.yml -e vm_name=claude01 -e usb_id=09fb:600
 ansible-playbook playbooks/share-dir.yml -e vm_name=jop01 -e host_dir=/opt/xilinx
 ansible-playbook playbooks/share-dir.yml -e vm_name=jop01 -e host_dir=/opt/xilinx -e config_only=true
 ansible-playbook playbooks/mount-shares.yml -e vm_name=jop01
+ansible-playbook playbooks/net-bridge-create.yml
+ansible-playbook playbooks/net-bridge-create.yml -e bridge_uplink=enp3s0
+ansible-playbook playbooks/net-status.yml
+ansible-playbook playbooks/vm-network.yml -e vm_name=jop-claude -e vm_network=bridged
+ansible-playbook playbooks/create.yml -e vm_name=jop03 -e vm_role=jop-dev -e vm_network=bridged
 ```
 

@@ -1,0 +1,315 @@
+---
+# Create the host bridge used for VM bridged networking, and define the matching
+# libvirt network.
+#
+# Usage:
+#   ansible-playbook playbooks/net-bridge-create.yml
+#   ansible-playbook playbooks/net-bridge-create.yml -e bridge_uplink=enp3s0
+#   ansible-playbook playbooks/net-bridge-create.yml -e host_bridge=br1 -e libvirt_bridge_network=lan
+#
+# The bridge adopts the uplink's IPv4 configuration (static address or DHCP) and
+# MAC address, so the host keeps its existing address on the LAN. The original
+# NetworkManager profile is kept (autoconnect disabled) so net-bridge-destroy
+# can restore it. Wireless interfaces cannot be bridged.
+
+- name: Create host bridge
+  hosts: localhost
+  become: true
+
+  tasks:
+    - name: Require NetworkManager
+      command: systemctl is-active NetworkManager
+      register: nm_active
+      changed_when: false
+      failed_when: nm_active.stdout | trim != 'active'
+
+    - name: Resolve bridge uplink interface
+      shell: |
+        set -euo pipefail
+
+        uplink="{{ bridge_uplink }}"
+
+        if [ -z "$uplink" ]; then
+          # First default-route interface that is wired and not itself a bridge
+          while IFS= read -r dev; do
+            [ -n "$dev" ] || continue
+            if [ -e "/sys/class/net/$dev/phy80211" ]; then
+              continue
+            fi
+            if [ -e "/sys/class/net/$dev/bridge" ]; then
+              continue
+            fi
+            uplink="$dev"
+            break
+          done < <(ip -o route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); break } }')
+        fi
+
+        echo "$uplink"
+      args:
+        executable: /bin/bash
+      register: uplink_probe
+      changed_when: false
+
+    - name: Set uplink fact
+      set_fact:
+        resolved_uplink: "{{ uplink_probe.stdout | trim }}"
+
+    - name: Fail when no uplink could be determined
+      fail:
+        msg: >-
+          Could not determine a wired uplink interface to bridge.
+          Pass one explicitly: -e bridge_uplink=<interface>
+      when: resolved_uplink == ''
+
+    - name: Check uplink interface
+      shell: |
+        set -euo pipefail
+
+        uplink="{{ resolved_uplink }}"
+
+        if [ ! -e "/sys/class/net/${uplink}" ]; then
+          echo "missing"
+          exit 0
+        fi
+        if [ -e "/sys/class/net/${uplink}/phy80211" ]; then
+          echo "wireless"
+          exit 0
+        fi
+        if [ -e "/sys/class/net/${uplink}/bridge" ]; then
+          echo "bridge"
+          exit 0
+        fi
+        echo "ok"
+      args:
+        executable: /bin/bash
+      register: uplink_kind
+      changed_when: false
+
+    - name: Fail on unusable uplink
+      fail:
+        msg: >-
+          {% if uplink_kind.stdout | trim == 'missing' %}
+          Interface '{{ resolved_uplink }}' does not exist on this host.
+          {% elif uplink_kind.stdout | trim == 'wireless' %}
+          Interface '{{ resolved_uplink }}' is wireless and cannot be bridged.
+          Use a wired interface: -e bridge_uplink=<interface>
+          {% else %}
+          Interface '{{ resolved_uplink }}' is already a bridge.
+          {% endif %}
+      when: uplink_kind.stdout | trim != 'ok'
+
+    - name: Display bridge plan
+      debug:
+        msg: "Bridging {{ resolved_uplink }} into {{ host_bridge }} (libvirt network '{{ libvirt_bridge_network }}')"
+
+    - name: Ensure bridge state directory exists
+      file:
+        path: "{{ bridge_state_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Create bridge and enslave uplink
+      shell: |
+        set -euo pipefail
+
+        bridge="{{ host_bridge }}"
+        uplink="{{ resolved_uplink }}"
+        slave_con="${bridge}-port-${uplink}"
+        state_file="{{ bridge_state_dir }}/${bridge}.orig"
+
+        # Already enslaved?
+        if [ -e "/sys/class/net/${uplink}/master" ]; then
+          master="$(basename "$(readlink -f "/sys/class/net/${uplink}/master")")"
+          if [ "$master" = "$bridge" ]; then
+            echo "already_bridged"
+            exit 0
+          fi
+          echo "ERROR: ${uplink} is already enslaved to ${master}" >&2
+          exit 1
+        fi
+
+        uplink_mac="$(cat "/sys/class/net/${uplink}/address")"
+
+        # Profile currently active on the uplink, whose IP config the bridge adopts
+        orig_con="$(nmcli -g GENERAL.CONNECTION device show "$uplink" 2>/dev/null || true)"
+        if [ "$orig_con" = "--" ]; then
+          orig_con=""
+        fi
+
+        ip4_method="auto"
+        ip4_addresses=""
+        ip4_gateway=""
+        ip4_dns=""
+        ip4_dns_search=""
+        ip6_method="auto"
+
+        if [ -n "$orig_con" ]; then
+          ip4_method="$(nmcli -g ipv4.method con show "$orig_con")"
+          ip4_addresses="$(nmcli -g ipv4.addresses con show "$orig_con")"
+          ip4_gateway="$(nmcli -g ipv4.gateway con show "$orig_con")"
+          ip4_dns="$(nmcli -g ipv4.dns con show "$orig_con")"
+          ip4_dns_search="$(nmcli -g ipv4.dns-search con show "$orig_con")"
+          ip6_method="$(nmcli -g ipv6.method con show "$orig_con")"
+        fi
+
+        printf 'uplink=%s\norig_con=%s\nslave_con=%s\n' \
+          "$uplink" "$orig_con" "$slave_con" > "$state_file"
+
+        # Bridge profile
+        if ! nmcli -g connection.id con show "$bridge" >/dev/null 2>&1; then
+          add_args=(type bridge con-name "$bridge" ifname "$bridge"
+                    bridge.stp no
+                    bridge.mac-address "$uplink_mac"
+                    connection.autoconnect yes
+                    connection.autoconnect-slaves yes
+                    ipv4.method "$ip4_method"
+                    ipv6.method "$ip6_method")
+
+          if [ "$ip4_method" = "manual" ]; then
+            add_args+=(ipv4.addresses "$ip4_addresses")
+            if [ -n "$ip4_gateway" ]; then
+              add_args+=(ipv4.gateway "$ip4_gateway")
+            fi
+          fi
+          if [ -n "$ip4_dns" ]; then
+            add_args+=(ipv4.dns "$ip4_dns")
+          fi
+          if [ -n "$ip4_dns_search" ]; then
+            add_args+=(ipv4.dns-search "$ip4_dns_search")
+          fi
+
+          nmcli con add "${add_args[@]}" >/dev/null
+        fi
+
+        # Bridge port profile for the uplink
+        if ! nmcli -g connection.id con show "$slave_con" >/dev/null 2>&1; then
+          nmcli con add type ethernet con-name "$slave_con" ifname "$uplink" \
+            master "$bridge" slave-type bridge \
+            connection.autoconnect yes >/dev/null
+        fi
+
+        # Hand the interface over: the original profile stays defined so it can
+        # be restored, but must not grab the interface back on boot.
+        if [ -n "$orig_con" ]; then
+          nmcli con mod "$orig_con" connection.autoconnect no
+          nmcli con down "$orig_con" >/dev/null 2>&1 || true
+        fi
+
+        nmcli con up "$bridge" >/dev/null
+        nmcli con up "$slave_con" >/dev/null 2>&1 || true
+
+        echo "bridged:${bridge}:${uplink}"
+      args:
+        executable: /bin/bash
+      register: bridge_setup
+      changed_when: "'bridged:' in bridge_setup.stdout"
+
+    - name: Wait for bridge to acquire an IPv4 address
+      shell: |
+        set -euo pipefail
+        ip -4 -o addr show "{{ host_bridge }}" | awk '{ print $4; exit }'
+      args:
+        executable: /bin/bash
+      register: bridge_addr
+      changed_when: false
+      retries: 12
+      delay: 5
+      until: bridge_addr.stdout | trim != ''
+
+    - name: Verify uplink is a bridge port
+      shell: |
+        set -euo pipefail
+        basename "$(readlink -f "/sys/class/net/{{ resolved_uplink }}/master")"
+      args:
+        executable: /bin/bash
+      register: uplink_master
+      changed_when: false
+      failed_when: uplink_master.stdout | trim != host_bridge
+
+    - name: Define libvirt bridged network
+      shell: |
+        set -euo pipefail
+
+        net="{{ libvirt_bridge_network }}"
+        bridge="{{ host_bridge }}"
+        xml="{{ bridge_state_dir }}/${net}.xml"
+
+        cat > "$xml" <<XML
+        <network>
+          <name>${net}</name>
+          <forward mode='bridge'/>
+          <bridge name='${bridge}'/>
+        </network>
+        XML
+
+        changed=no
+
+        needs_define=yes
+        if virsh net-info "$net" >/dev/null 2>&1; then
+          cur_bridge="$(virsh net-dumpxml "$net" | sed -n "s/.*<bridge name=['\"]\([^'\"]*\)['\"].*/\1/p" | head -1)"
+          cur_mode="$(virsh net-dumpxml "$net" | sed -n "s/.*<forward mode=['\"]\([^'\"]*\)['\"].*/\1/p" | head -1)"
+          if [ "$cur_bridge" = "$bridge" ] && [ "$cur_mode" = "bridge" ]; then
+            needs_define=no
+          fi
+        fi
+
+        if [ "$needs_define" = "yes" ]; then
+          virsh net-define "$xml" >/dev/null
+          changed=yes
+        fi
+
+        if ! virsh net-list --name | grep -qx "$net"; then
+          virsh net-start "$net" >/dev/null
+          changed=yes
+        fi
+
+        if [ "$(virsh net-info "$net" | awk '/^Autostart:/ { print $2 }')" != "yes" ]; then
+          virsh net-autostart "$net" >/dev/null
+          changed=yes
+        fi
+
+        echo "changed:${changed}"
+      args:
+        executable: /bin/bash
+      register: libvirt_net
+      changed_when: "'changed:yes' in libvirt_net.stdout"
+
+    - name: Warn when bridged traffic may be filtered by docker
+      shell: |
+        set -euo pipefail
+        if [ -r /proc/sys/net/bridge/bridge-nf-call-iptables ] &&
+           [ "$(cat /proc/sys/net/bridge/bridge-nf-call-iptables)" = "1" ] &&
+           [ "$(iptables -L FORWARD -n | awk 'NR == 1 { print $4 }' | tr -d ')')" = "DROP" ]; then
+          echo "filtered"
+        else
+          echo "clear"
+        fi
+      args:
+        executable: /bin/bash
+      register: bridge_netfilter
+      changed_when: false
+      failed_when: false
+      environment:
+        PATH: "/usr/sbin:/sbin:{{ ansible_env.PATH }}"
+
+    - name: Display bridge netfilter warning
+      debug:
+        msg: |
+          WARNING: br_netfilter is active and the iptables FORWARD policy is DROP
+          (usually set by docker). Bridged VM traffic may be dropped. Fix with:
+            iptables -I FORWARD -i {{ host_bridge }} -j ACCEPT
+            iptables -I FORWARD -o {{ host_bridge }} -j ACCEPT
+      when: bridge_netfilter.stdout | default('') | trim == 'filtered'
+
+    - name: Display bridge summary
+      debug:
+        msg: |
+          Host bridge ready.
+            Bridge:          {{ host_bridge }} ({{ bridge_addr.stdout | trim }})
+            Uplink:          {{ resolved_uplink }}
+            libvirt network: {{ libvirt_bridge_network }}
+
+          Create bridged VMs with:
+            ./vm create <name> <type> --bridged
+          Move an existing VM onto the bridge with:
+            ./vm net set <name> bridged

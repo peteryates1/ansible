@@ -23,8 +23,24 @@
       changed_when: false
       ignore_errors: true
 
+    - name: Get VM network attachment
+      shell: |
+        set -euo pipefail
+        . "{{ vm_net_lib }}"
+        vm_net_attachment "{{ vm_name }}"
+      args:
+        executable: /bin/bash
+      register: vm_attachment
+      changed_when: false
+      ignore_errors: true
+
     - name: Get VM IP (if running)
-      shell: virsh domifaddr {{ vm_name | quote }} | grep -oP '(\d+\.){3}\d+' | head -1
+      shell: |
+        set -euo pipefail
+        . "{{ vm_ip_lib }}"
+        vm_ip_lookup "{{ vm_name }}"
+      args:
+        executable: /bin/bash
       register: vm_ip
       changed_when: false
       ignore_errors: true
@@ -40,9 +56,10 @@
         msg: |
           VM: {{ vm_name }}
           State: {{ vm_state.stdout | default('not found') }}
-          IP: {{ vm_ip.stdout | default('N/A') }}
+          Network: {{ (vm_attachment.stdout | default('') | trim).split('|')[0:2] | join('/') | default('N/A', true) }}
+          IP: {{ vm_ip.stdout | default('') | trim | default('N/A', true) }}
           Directory: {{ base_image_dir }}/{{ vm_name }}
           Exists: {{ vm_dir.stat.exists }}
-          {% if vm_ip.stdout | default('') != '' %}
-          SSH: ssh peter@{{ vm_ip.stdout }}
+          {% if vm_ip.stdout | default('') | trim != '' %}
+          SSH: ssh peter@{{ vm_ip.stdout | trim }}
           {% endif %}

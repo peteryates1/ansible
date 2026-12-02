@@ -31,6 +31,17 @@ ssh_deletekeys: true
 ssh_genkeytypes: ['ed25519', 'rsa']
 
 # No packages - already in template
+{% if vm_network == 'bridged' and vm_lan_subnet %}
+
+runcmd:
+  # This VM is bridged onto the LAN. The template's firewall rules scope xrdp to
+  # the libvirt NAT subnet, so allow it from the LAN subnet as well.
+  - |
+    if systemctl is-enabled xrdp >/dev/null 2>&1; then
+      ufw allow from {{ vm_lan_subnet }} to any port 3389 proto tcp
+    fi
+{% else %}
 # No runcmd - already in template
+{% endif %}
 
 final_message: "Instance {{ vm_name }} is ready!"

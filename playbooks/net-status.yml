@@ -1,0 +1,91 @@
+---
+# Show host bridge state, libvirt networks, and each VM's network attachment.
+#
+# Usage:
+#   ansible-playbook playbooks/net-status.yml
+
+- name: Network status
+  hosts: localhost
+  become: true
+
+  tasks:
+    - name: Collect host bridge state
+      shell: |
+        set -euo pipefail
+
+        bridge="{{ host_bridge }}"
+
+        if [ ! -e "/sys/class/net/${bridge}" ]; then
+          echo "Host bridge ${bridge}: not present"
+          echo "  Create it with: ./vm net bridge-create"
+          exit 0
+        fi
+
+        addr="$(ip -4 -o addr show "$bridge" | awk '{ print $4 }' | paste -sd, -)"
+        [ -n "$addr" ] || addr="(no IPv4 address)"
+        ports="$(ls "/sys/class/net/${bridge}/brif" 2>/dev/null | grep -v '^vnet' | paste -sd, -)"
+        [ -n "$ports" ] || ports="(none)"
+        taps="$(ls "/sys/class/net/${bridge}/brif" 2>/dev/null | grep '^vnet' | paste -sd, - || true)"
+        [ -n "$taps" ] || taps="(none)"
+
+        echo "Host bridge ${bridge}: up"
+        echo "  Address:    ${addr}"
+        echo "  Uplinks:    ${ports}"
+        echo "  VM taps:    ${taps}"
+
+        if [ -r /proc/sys/net/bridge/bridge-nf-call-iptables ] &&
+           [ "$(cat /proc/sys/net/bridge/bridge-nf-call-iptables)" = "1" ]; then
+          echo "  Note:       br_netfilter is active; bridged frames traverse iptables FORWARD"
+        fi
+      args:
+        executable: /bin/bash
+      register: bridge_state
+      changed_when: false
+
+    - name: Collect libvirt networks
+      shell: virsh net-list --all
+      register: net_list
+      changed_when: false
+
+    - name: Collect per-VM network attachment
+      shell: |
+        set -euo pipefail
+        . "{{ vm_ip_lib }}"
+        . "{{ vm_net_lib }}"
+
+        printf '%-16s %-10s %-10s %-12s %s\n' "VM" "STATE" "TYPE" "SOURCE" "IP"
+        printf '%-16s %-10s %-10s %-12s %s\n' "----------------" "----------" "----------" "------------" "---------------"
+
+        while IFS= read -r vm; do
+          [ -n "$vm" ] || continue
+
+          state="$(virsh domstate "$vm" 2>/dev/null || echo unknown)"
+
+          attachment="$(vm_net_attachment "$vm")"
+          iface_type="${attachment%%|*}"
+          rest="${attachment#*|}"
+          source="${rest%%|*}"
+          mac="${rest#*|}"
+
+          ip="-"
+          if [ "$state" = "running" ]; then
+            ip="$(vm_ip_lookup "$vm" "$mac")"
+            [ -n "$ip" ] || ip="(unknown)"
+          fi
+
+          printf '%-16s %-10s %-10s %-12s %s\n' "$vm" "$state" "$iface_type" "$source" "$ip"
+        done < <(virsh list --all --name)
+      args:
+        executable: /bin/bash
+      register: vm_nets
+      changed_when: false
+
+    - name: Display network status
+      debug:
+        msg: |
+          {{ bridge_state.stdout }}
+
+          libvirt networks:
+          {{ net_list.stdout }}
+
+          {{ vm_nets.stdout }}

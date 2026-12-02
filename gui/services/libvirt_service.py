@@ -31,6 +31,7 @@ class LibvirtService:
                 'memory': info[2] // 1024,  # KiB -> MiB
                 'vcpus': info[3],
                 'ip': self._get_ip(dom) if state_num == 1 else '',
+                'network': self._get_network(dom),
             })
         vms.sort(key=lambda v: v['name'])
         return vms
@@ -78,45 +79,81 @@ class LibvirtService:
         info = dom.info()
         return STATE_NAMES.get(info[0], 'unknown')
 
+    def _get_attachment(self, dom):
+        """(iface_type, source_name, mac) for the domain's first interface."""
+        try:
+            root = ET.fromstring(dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE))
+            iface = root.find(".//devices/interface")
+            if iface is None:
+                return ('', '', '')
+            iface_type = iface.get('type', '')
+            source = iface.find('source')
+            name = ''
+            if source is not None:
+                name = (
+                    source.get('network')
+                    or source.get('bridge')
+                    or source.get('dev')
+                    or ''
+                )
+            mac_elem = iface.find('mac')
+            mac = mac_elem.get('address', '').lower() if mac_elem is not None else ''
+            return (iface_type, name, mac)
+        except Exception:
+            return ('', '', '')
+
+    def _get_network(self, dom):
+        """Interface attachment as 'network/default' or 'bridge/br0'."""
+        iface_type, name, _mac = self._get_attachment(dom)
+        if not iface_type:
+            return ''
+        return f"{iface_type}/{name}" if name else iface_type
+
     def _get_ip(self, dom):
         try:
-            # Get MAC address from domain XML
-            xml_str = dom.XMLDesc(0)
-            root = ET.fromstring(xml_str)
-            mac_elem = root.find(".//interface/mac")
-            if mac_elem is None:
-                return ''
-            mac = mac_elem.get('address', '').lower()
+            iface_type, net_name, mac = self._get_attachment(dom)
             if not mac:
                 return ''
 
-            # Try DHCP leases from default network
-            conn = self.connect()
-            try:
-                net = conn.networkLookupByName('default')
-                for lease in net.DHCPLeases():
-                    if lease.get('mac', '').lower() == mac:
-                        return lease.get('ipaddr', '')
+            # Only the network this VM is currently attached to -- a
+            # NAT-style network's dnsmasq lease file keeps stale entries for
+            # MACs that have since moved to a different network (e.g. a VM
+            # switched from 'default' to 'bridged'), so scanning every active
+            # network can return an address the VM no longer has.
+            if iface_type == 'network' and net_name:
+                conn = self.connect()
+                try:
+                    net = conn.networkLookupByName(net_name)
+                    for lease in net.DHCPLeases():
+                        if lease.get('mac', '').lower() == mac:
+                            return lease.get('ipaddr', '')
 
-                # Try static reservations in network XML
-                net_xml = ET.fromstring(net.XMLDesc())
-                for host in net_xml.findall(".//dhcp/host"):
-                    if host.get('mac', '').lower() == mac:
-                        return host.get('ip', '')
-            except libvirt.libvirtError:
-                pass
+                    net_xml = ET.fromstring(net.XMLDesc())
+                    for host in net_xml.findall(".//dhcp/host"):
+                        if host.get('mac', '').lower() == mac:
+                            return host.get('ip', '')
+                except libvirt.libvirtError:
+                    pass
 
-            # Fallback: domain interface addresses
-            try:
-                ifaces = dom.interfaceAddresses(
-                    libvirt.VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_LEASE
-                )
+            # Bridged VMs have no libvirt lease: ask the guest agent, then the
+            # host ARP cache, then any lease libvirt happens to know about.
+            for source in (
+                libvirt.VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_AGENT,
+                libvirt.VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_ARP,
+                libvirt.VIR_DOMAIN_INTERFACE_ADDRESSES_SRC_LEASE,
+            ):
+                try:
+                    ifaces = dom.interfaceAddresses(source)
+                except libvirt.libvirtError:
+                    continue
                 for iface_info in ifaces.values():
                     for addr in iface_info.get('addrs', []):
-                        if addr.get('type') == 0:  # IPv4
-                            return addr.get('addr', '')
-            except libvirt.libvirtError:
-                pass
+                        ip = addr.get('addr', '')
+                        if addr.get('type') != 0 or not ip:  # IPv4 only
+                            continue
+                        if ip.startswith('127.') or ip.startswith('169.254.'):
+                            continue
+                        return ip
         except Exception:
             pass
         return ''

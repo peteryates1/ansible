@@ -3,8 +3,8 @@ from PySide6.QtGui import QColor
 
 from gui.constants import STATE_COLORS
 
-COLUMNS = ['Name', 'State', 'IP', 'Memory (MiB)', 'vCPUs']
-COLUMN_KEYS = ['name', 'state', 'ip', 'memory', 'vcpus']
+COLUMNS = ['Name', 'State', 'IP', 'Network', 'Memory (MiB)', 'vCPUs']
+COLUMN_KEYS = ['name', 'state', 'ip', 'network', 'memory', 'vcpus']
 
 
 class VMTableModel(QAbstractTableModel):
