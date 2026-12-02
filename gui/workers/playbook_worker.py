@@ -1,6 +1,6 @@
 import subprocess
 
-from gui.workers.base_worker import BaseWorker
+from gui.workers.base_worker import BaseWorker, ansible_playbook_cmd
 from gui.constants import PROJECT_DIR
 
 
@@ -11,13 +11,13 @@ class PlaybookWorker(BaseWorker):
         self._extra_vars = extra_vars or {}
 
     def run(self):
-        cmd = ['sudo', 'ansible-playbook', f'playbooks/{self._playbook}.yml']
-        for key, value in self._extra_vars.items():
-            cmd.extend(['-e', f"{key}={value}"])
-
-        self.output_line.emit(f"$ {' '.join(cmd)}\n")
-
         try:
+            cmd = ansible_playbook_cmd() + [f'playbooks/{self._playbook}.yml']
+            for key, value in self._extra_vars.items():
+                cmd.extend(['-e', f"{key}={value}"])
+
+            self.output_line.emit(f"$ {' '.join(cmd)}\n")
+
             proc = subprocess.Popen(
                 cmd,
                 cwd=PROJECT_DIR,

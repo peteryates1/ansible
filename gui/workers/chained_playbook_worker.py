@@ -1,6 +1,6 @@
 import subprocess
 
-from gui.workers.base_worker import BaseWorker
+from gui.workers.base_worker import BaseWorker, ansible_playbook_cmd
 from gui.constants import PROJECT_DIR
 
 
@@ -25,13 +25,13 @@ class ChainedPlaybookWorker(BaseWorker):
                 f"\n--- [{i}/{len(self._tasks)}] {vm_name} ---\n"
             )
 
-            cmd = ['sudo', 'ansible-playbook', f'playbooks/{playbook}.yml']
-            for key, value in extra_vars.items():
-                cmd.extend(['-e', f"{key}={value}"])
-
-            self.output_line.emit(f"$ {' '.join(cmd)}\n")
-
             try:
+                cmd = ansible_playbook_cmd() + [f'playbooks/{playbook}.yml']
+                for key, value in extra_vars.items():
+                    cmd.extend(['-e', f"{key}={value}"])
+
+                self.output_line.emit(f"$ {' '.join(cmd)}\n")
+
                 proc = subprocess.Popen(
                     cmd,
                     cwd=PROJECT_DIR,

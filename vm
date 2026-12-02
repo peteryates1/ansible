@@ -80,8 +80,16 @@ ARG4="${4:-}"
 
 run_playbook() {
     local playbook="$1"
+    local ansible_playbook
     shift
-    sudo ansible-playbook "playbooks/${playbook}.yml" "$@"
+    # sudo resets PATH to its secure_path, so an ansible-playbook in
+    # ~/.local/bin (pipx, pip --user) is invisible to root. Resolve it here.
+    if ! ansible_playbook="$(command -v ansible-playbook)"; then
+        echo "ansible-playbook not found in PATH." >&2
+        echo "Install it: sudo apt install ansible  (or: pipx install ansible)" >&2
+        exit 1
+    fi
+    sudo "$ansible_playbook" "playbooks/${playbook}.yml" "$@"
 }
 
 list_host_usb() {
