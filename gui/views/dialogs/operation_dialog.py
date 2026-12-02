@@ -1,9 +1,13 @@
-from PySide6.QtCore import Qt, Slot
+from PySide6.QtCore import Qt, QTimer, Slot
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout,
     QTextEdit, QPushButton, QLabel,
 )
 from PySide6.QtGui import QFont, QTextCursor
+
+
+# Seconds a successful operation's dialog stays up before closing itself.
+AUTO_CLOSE_SECONDS = 2
 
 
 class OperationDialog(QDialog):
@@ -30,6 +34,11 @@ class OperationDialog(QDialog):
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
 
+        self._keep_open_btn = QPushButton("Keep open")
+        self._keep_open_btn.setVisible(False)
+        self._keep_open_btn.clicked.connect(self._stop_auto_close)
+        btn_layout.addWidget(self._keep_open_btn)
+
         self._cancel_btn = QPushButton("Cancel")
         self._cancel_btn.clicked.connect(self._on_cancel)
         btn_layout.addWidget(self._cancel_btn)
@@ -40,6 +49,12 @@ class OperationDialog(QDialog):
         btn_layout.addWidget(self._close_btn)
 
         layout.addLayout(btn_layout)
+
+        # Successful runs close themselves after a short countdown
+        self._auto_close_remaining = 0
+        self._auto_close_timer = QTimer(self)
+        self._auto_close_timer.setInterval(1000)
+        self._auto_close_timer.timeout.connect(self._on_auto_close_tick)
 
         # Connect worker signals
         self._worker.output_line.connect(self._on_output)
@@ -72,6 +87,33 @@ class OperationDialog(QDialog):
         self._cancel_btn.setEnabled(False)
         self._close_btn.setEnabled(True)
         self._close_btn.setFocus()
+
+        if self._success:
+            self._completed_text = self._status_label.text()
+            self._auto_close_remaining = AUTO_CLOSE_SECONDS
+            self._show_auto_close_countdown()
+            self._keep_open_btn.setVisible(True)
+            self._auto_close_timer.start()
+
+    def _show_auto_close_countdown(self):
+        self._status_label.setText(
+            f"{self._completed_text} \u2014 closing in {self._auto_close_remaining}s"
+        )
+
+    @Slot()
+    def _on_auto_close_tick(self):
+        self._auto_close_remaining -= 1
+        if self._auto_close_remaining <= 0:
+            self._auto_close_timer.stop()
+            self.accept()
+            return
+        self._show_auto_close_countdown()
+
+    @Slot()
+    def _stop_auto_close(self):
+        self._auto_close_timer.stop()
+        self._status_label.setText(self._completed_text)
+        self._keep_open_btn.setVisible(False)
 
     @Slot()
     def _on_cancel(self):
