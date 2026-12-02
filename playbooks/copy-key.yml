@@ -23,12 +23,22 @@
       when: src_vm is not defined or dest_vm is not defined
 
     - name: Get source VM IP
-      shell: virsh domifaddr {{ src_vm | quote }} | grep -oP '(\d+\.){3}\d+' | head -1
+      shell: |
+        set -euo pipefail
+        . "{{ vm_ip_lib }}"
+        vm_ip_lookup "{{ src_vm }}"
+      args:
+        executable: /bin/bash
       register: src_ip
       changed_when: false
 
     - name: Get destination VM IP
-      shell: virsh domifaddr {{ dest_vm | quote }} | grep -oP '(\d+\.){3}\d+' | head -1
+      shell: |
+        set -euo pipefail
+        . "{{ vm_ip_lib }}"
+        vm_ip_lookup "{{ dest_vm }}"
+      args:
+        executable: /bin/bash
       register: dest_ip
       changed_when: false
 
