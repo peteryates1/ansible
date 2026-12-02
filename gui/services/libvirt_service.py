@@ -5,21 +5,52 @@ import libvirt
 from gui.constants import LIBVIRT_URI, STATE_NAMES
 
 
+# libvirt prints every error to stderr by default, on top of raising it.
+# Errors still surface as exceptions (shown in the status bar); this only
+# stops a dead connection from flooding the terminal on every refresh.
+libvirt.registerErrorHandler(lambda _ctx, _err: None, None)
+
+
 class LibvirtService:
     def __init__(self):
         self._conn = None
 
     def connect(self):
+        # The connection is cached for the GUI's lifetime, but the daemon can
+        # go away under it (libvirtd/virtqemud restart or upgrade), leaving a
+        # closed socket that fails every call. Reopen it when that happens.
+        if self._conn is not None and not self._is_alive(self._conn):
+            self._drop()
         if self._conn is None:
             self._conn = libvirt.open(LIBVIRT_URI)
         return self._conn
 
     def close(self):
         if self._conn is not None:
-            self._conn.close()
+            try:
+                self._conn.close()
+            except libvirt.libvirtError:
+                pass
             self._conn = None
 
+    @staticmethod
+    def _is_alive(conn):
+        try:
+            return conn.isAlive() == 1
+        except libvirt.libvirtError:
+            return False
+
+    def _drop(self):
+        self.close()
+
     def list_vms(self):
+        try:
+            return self._list_vms()
+        except libvirt.libvirtError:
+            self._drop()
+            return self._list_vms()
+
+    def _list_vms(self):
         conn = self.connect()
         vms = []
         for dom in conn.listAllDomains():
