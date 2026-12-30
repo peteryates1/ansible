@@ -249,13 +249,14 @@ class USBPanel(QWidget):
             return
         try:
             ok = self._libvirt.find_and_detach_usb(
-                dev.assigned_vm, dev.vendor_id, dev.product_id
+                dev.assigned_vm, dev.vendor_id, dev.product_id,
+                bus=dev.bus, device=dev.device,
             )
             if ok:
                 self.window().statusBar().showMessage(
                     f"Detached {dev.usb_id} from {dev.assigned_vm}", 3000
                 )
-            else:
+            elif dev.attached is not False:
                 QMessageBox.warning(
                     self, "Detach",
                     f"Device {dev.usb_id} not found in {dev.assigned_vm} XML"

@@ -234,11 +234,15 @@ class LibvirtService:
             devices.append(device)
         return devices
 
-    def find_and_detach_usb(self, vm_name, vendor_id, product_id):
-        """Find a USB device in a VM by vendor:product and detach it.
+    def find_and_detach_usb(self, vm_name, vendor_id, product_id,
+                            bus=None, device=None):
+        """Find a USB device in a VM and detach it.
 
-        Matches against both vendor:product and bus:device addressed hostdevs
-        in both running and persistent configs. Returns True if detached.
+        When the host bus/device is given, the hostdev with exactly that
+        address is detached; vendor:product is only used for hostdevs that are
+        addressed by vendor:product (which implies the ID is unique). Without
+        this, removing one of several identical devices (e.g. five Picos)
+        detached whichever came first in the XML. Returns True if detached.
         """
         conn = self.connect()
         dom = conn.lookupByName(vm_name)
@@ -250,7 +254,7 @@ class LibvirtService:
         if is_running:
             xml_str = dom.XMLDesc(0)
             hostdev_xml = self._find_usb_hostdev_xml(
-                xml_str, vendor_id, product_id
+                xml_str, vendor_id, product_id, bus, device
             )
             if hostdev_xml:
                 try:
@@ -264,7 +268,7 @@ class LibvirtService:
         # Also try persistent config (may differ from running)
         inactive_xml = dom.XMLDesc(libvirt.VIR_DOMAIN_XML_INACTIVE)
         hostdev_xml = self._find_usb_hostdev_xml(
-            inactive_xml, vendor_id, product_id
+            inactive_xml, vendor_id, product_id, bus, device
         )
         if hostdev_xml:
             try:
@@ -277,14 +281,26 @@ class LibvirtService:
 
         return detached
 
-    def _find_usb_hostdev_xml(self, domain_xml, vendor_id, product_id):
-        """Find a hostdev element matching vendor:product in domain XML.
+    def _find_usb_hostdev_xml(self, domain_xml, vendor_id, product_id,
+                              bus=None, device=None):
+        """Find the hostdev element for a USB device in domain XML.
 
-        Matches vendor:product addressed devices directly.
-        For bus:device addressed devices, resolves the host USB address
-        via sysfs to match against vendor:product.
+        With bus/device: an address-addressed hostdev must match that exact
+        address. Without them, an address-addressed hostdev matches when the
+        host device at that address has the vendor:product. Vendor-addressed
+        hostdevs match on vendor:product either way.
         """
         import subprocess
+
+        def _int(v):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return None
+
+        want_addr = None
+        if _int(bus) is not None and _int(device) is not None:
+            want_addr = (_int(bus), _int(device))
 
         root = ET.fromstring(domain_xml)
         vid = vendor_id.lower().replace('0x', '')
@@ -299,35 +315,35 @@ class LibvirtService:
             product_elem = source.find("product")
             address_elem = source.find("address")
 
-            # Direct vendor:product match
             if vendor_elem is not None and product_elem is not None:
                 dev_vid = vendor_elem.get('id', '').replace('0x', '').lower()
                 dev_pid = product_elem.get('id', '').replace('0x', '').lower()
                 if dev_vid == vid and dev_pid == pid:
                     return ET.tostring(hostdev, encoding='unicode')
+                continue
 
-            # Bus:device match - check if the host device at that address
-            # has our vendor:product
-            if address_elem is not None:
-                bus = address_elem.get('bus', '')
-                device = address_elem.get('device', '')
-                if bus and device:
-                    try:
-                        bus_pad = f"{int(bus):03d}"
-                        dev_pad = f"{int(device):03d}"
-                        result = subprocess.run(
-                            ['lsusb', '-s', f'{bus_pad}:{dev_pad}'],
-                            capture_output=True, text=True, timeout=5
-                        )
-                        if result.returncode == 0:
-                            for line in result.stdout.strip().splitlines():
-                                if f'{vid}:{pid}' in line.lower():
-                                    return ET.tostring(
-                                        hostdev, encoding='unicode'
-                                    )
-                    except Exception:
-                        pass
+            if address_elem is None:
+                continue
+            addr = (_int(address_elem.get('bus')),
+                    _int(address_elem.get('device')))
+            if None in addr:
+                continue
 
+            if want_addr is not None:
+                if addr == want_addr:
+                    return ET.tostring(hostdev, encoding='unicode')
+                continue
+
+            try:
+                result = subprocess.run(
+                    ['lsusb', '-s', f'{addr[0]:03d}:{addr[1]:03d}'],
+                    capture_output=True, text=True, timeout=5
+                )
+                if result.returncode == 0 and \
+                        f'{vid}:{pid}' in result.stdout.lower():
+                    return ET.tostring(hostdev, encoding='unicode')
+            except Exception:
+                pass
         return None
 
     def get_share_xml_block(self, vm_name, host_dir):
