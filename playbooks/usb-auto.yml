@@ -144,31 +144,77 @@
         state: directory
         mode: '0755'
 
-    - name: Ensure VM has a USB controller
+    # Every passthrough device, plus the SPICE tablet and USB redirection
+    # channels, occupies a port on the VM's USB controllers. A qemu-xhci
+    # controller has at most 15, and once they are all taken every attach
+    # fails with "No free USB ports". Add controllers (15 ports each) when the
+    # VM's auto-passthrough rules would not fit. USB controllers cannot be
+    # hot-plugged, so new ones take effect at the VM's next start.
+    - name: Ensure VM has enough USB ports
       shell: |
         set -euo pipefail
 
-        if virsh dumpxml "{{ requested_vm_name }}" | grep -qi "<controller type='usb'"; then
-          echo "usb_controller=present"
-          exit 0
+        vm="{{ requested_vm_name }}"
+        rules_dir="{{ udev_rules_dir }}"
+        this_rule="90-vm-usb-${vm}-{{ usb_vendor }}{{ usb_product }}{{ '-port-' + usb_port_safe if usb_port else ('-' + usb_serial if usb_serial else '') }}.rules"
+
+        inactive="$(virsh dumpxml --inactive "$vm")"
+        live="$(virsh dumpxml "$vm")"
+
+        # Port capacity of the existing USB controllers
+        capacity=0
+        max_index=-1
+        while IFS= read -r ctrl; do
+          [ -n "$ctrl" ] || continue
+          ports="$(printf '%s\n' "$ctrl" | sed -n "s/.*ports=['\"]\([0-9]*\)['\"].*/\1/p")"
+          if [ -z "$ports" ]; then
+            case "$ctrl" in
+              *xhci*) ports=4 ;;
+              *)      ports=2 ;;
+            esac
+          fi
+          capacity=$((capacity + ports))
+          index="$(printf '%s\n' "$ctrl" | sed -n "s/.*index=['\"]\([0-9]*\)['\"].*/\1/p")"
+          if [ -n "$index" ] && [ "$index" -gt "$max_index" ]; then
+            max_index="$index"
+          fi
+        done < <(printf '%s\n' "$inactive" | grep -o "<controller type=['\"]usb['\"][^>]*>" || true)
+
+        # Non-passthrough USB devices (SPICE tablet, redirection channels, hubs)
+        other="$(printf '%s\n' "$inactive" | grep -cE "<input [^>]*bus=['\"]usb['\"]|<redirdev [^>]*bus=['\"]usb['\"]|<hub type=['\"]usb['\"]" || true)"
+
+        # Auto-passthrough rules for this VM, counting the one being added
+        rules="$(ls -1 "$rules_dir" 2>/dev/null | grep -cE "^90-vm-usb-${vm}-[0-9a-f]{8}(-.*)?\.rules$" || true)"
+        if [ ! -f "${rules_dir}/${this_rule}" ]; then
+          rules=$((rules + 1))
         fi
 
-        controller_xml="$(mktemp /tmp/usb-controller-XXXXXX.xml)"
-        cleanup() {
+        # Manually attached devices count too; the new device needs one more
+        live_hostdevs="$(printf '%s\n' "$live" | grep -c "<hostdev mode=['\"]subsystem['\"] type=['\"]usb['\"]" || true)"
+        hostdevs="$rules"
+        if [ $((live_hostdevs + 1)) -gt "$hostdevs" ]; then
+          hostdevs=$((live_hostdevs + 1))
+        fi
+
+        needed=$((other + hostdevs))
+        echo "usb_ports=capacity:${capacity} needed:${needed}"
+
+        added=0
+        while [ "$capacity" -lt "$needed" ]; do
+          max_index=$((max_index + 1))
+          controller_xml="$(mktemp /tmp/usb-controller-XXXXXX.xml)"
+          printf "<controller type='usb' index='%s' model='qemu-xhci' ports='15'/>\n" "$max_index" > "$controller_xml"
+          virsh attach-device "$vm" "$controller_xml" --config >/dev/null
           rm -f "$controller_xml"
-        }
-        trap cleanup EXIT
+          capacity=$((capacity + 15))
+          added=$((added + 1))
+        done
 
-        cat > "$controller_xml" <<EOF
-        <controller type='usb' model='qemu-xhci'/>
-        EOF
-
-        virsh attach-device "{{ requested_vm_name }}" "$controller_xml" --config
-        if virsh domstate "{{ requested_vm_name }}" | tr '[:upper:]' '[:lower:]' | grep -q "running"; then
-          virsh attach-device "{{ requested_vm_name }}" "$controller_xml" --live
+        if [ "$added" -gt 0 ]; then
+          echo "usb_controller=added:${added}"
+        else
+          echo "usb_controller=sufficient"
         fi
-
-        echo "usb_controller=added"
       args:
         executable: /bin/bash
       register: usb_controller_result
@@ -580,6 +626,8 @@
                   if [ -z "${FOUND_BUS:-}" ] && [ -n "$SERIAL" ]; then
                     find_usb_device "$VENDOR" "$PRODUCT" "$SERIAL" || true
                   fi
+                elif echo "$err" | grep -q "No free USB ports"; then
+                  log "Failed to attach $VENDOR:$PRODUCT to $VM: no free USB ports on its controllers. Re-run './vm usb-auto' for this device to add a controller, then restart $VM"
                 else
                   log "Failed to attach $VENDOR:$PRODUCT to $VM: $err"
                 fi
@@ -781,12 +829,22 @@
         </hostdev>
         EOF
 
-        virsh attach-device "{{ requested_vm_name }}" "$xml" --live 2>/dev/null && echo "attached" || echo "attach_failed"
+        if err="$(virsh attach-device "{{ requested_vm_name }}" "$xml" --live 2>&1)"; then
+          echo "attached"
+        else
+          echo "attach_failed"
+          printf '%s\n' "$err" | sed -n 's/^error: //p' | tail -1
+        fi
       args:
         executable: /bin/bash
       register: initial_attach
-      changed_when: "'attached' in initial_attach.stdout"
+      changed_when: "(initial_attach.stdout_lines | default([]) | first | default('')) == 'attached'"
       ignore_errors: true
+
+    - name: Set initial attach status
+      set_fact:
+        initial_attach_status: "{{ initial_attach.stdout_lines | default([]) | first | default('') }}"
+        initial_attach_error: "{{ (initial_attach.stdout_lines | default([]))[1:] | join(' ') }}"
 
     - name: Display summary
       debug:
@@ -795,15 +853,21 @@
             Device: {{ usb_vendor }}:{{ usb_product }}
             VM: {{ requested_vm_name }}
             Rule: {{ udev_rules_dir }}/90-vm-usb-{{ requested_vm_name }}-{{ usb_vendor }}{{ usb_product }}.rules
-          {% if initial_attach.stdout is defined and 'attached' in initial_attach.stdout %}
+          {% if initial_attach_status == 'attached' %}
             Status: Device attached to VM now
-          {% elif initial_attach.stdout is defined and 'already_attached' in initial_attach.stdout %}
+          {% elif initial_attach_status == 'already_attached' %}
             Status: Device already attached to VM
-          {% elif initial_attach.stdout is defined and 'device_not_present' in initial_attach.stdout %}
+          {% elif initial_attach_status == 'device_not_present' %}
             Status: Device not currently plugged in (will auto-attach on plug)
-          {% elif initial_attach.stdout is defined and 'vm_not_running' in initial_attach.stdout %}
+          {% elif initial_attach_status == 'vm_not_running' %}
             Status: VM not running (will auto-attach when VM running and device plugged in)
+          {% elif initial_attach_status == 'attach_failed' %}
+            Status: ATTACH FAILED: {{ initial_attach_error | default('unknown error', true) }}
           {% else %}
             Status: Rule configured (will auto-attach on plug)
+          {% endif %}
+          {% if 'usb_controller=added' in usb_controller_result.stdout %}
+            USB ports: added {{ usb_controller_result.stdout | regex_search('added:([0-9]+)', '\\1') | first }} controller(s) to {{ requested_vm_name }} ({{ usb_controller_result.stdout_lines | first }}).
+            Restart {{ requested_vm_name }} for the new ports to take effect; devices re-attach automatically on start.
           {% endif %}
           USB devices are automatically re-attached when the VM starts (via libvirt qemu hook).

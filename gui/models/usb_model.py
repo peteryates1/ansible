@@ -37,8 +37,18 @@ class USBTableModel(QAbstractTableModel):
             if col == COL_ASSIGNED:
                 return dev.assigned_vm or '-'
             if col == COL_MODE:
+                if dev.assignment_mode == 'auto' and dev.attached is False:
+                    return 'auto (not attached)'
                 return dev.assignment_mode or '-'
+        if role == Qt.ToolTipRole and dev.attached is False:
+            return (
+                f"Auto-passthrough rule for {dev.assigned_vm} exists, but the "
+                "device is not in the VM. Often the VM has no free USB ports: "
+                "re-run Auto-assign to add a USB controller, then restart the VM."
+            )
         if role == Qt.ForegroundRole:
+            if dev.attached is False:
+                return QColor('#F44336')
             if dev.assigned_vm:
                 return QColor('#888888')
         if role == Qt.BackgroundRole:

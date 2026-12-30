@@ -19,6 +19,10 @@ class USBDevice:
         self.assigned_vm = ''
         self.assignment_mode = ''   # 'auto', 'live', or ''
         self.assignment_port = ''   # port path used to match auto rule
+        # For auto assignments to a running VM: whether the device is really
+        # in the VM. False means the rule exists but the attach failed (for
+        # example "No free USB ports"). None when it cannot be known.
+        self.attached = None
 
     @property
     def usb_id(self):
@@ -80,7 +84,9 @@ class USBService:
 
         # Get assignments
         auto_rules = self._parse_auto_rules()
-        live_assignments = self._get_live_assignments()
+        live_assignments, live_by_address, running_attached = (
+            self._get_live_assignments()
+        )
 
         for dev in devices:
             # Check auto rules first
@@ -103,8 +109,25 @@ class USBService:
                     (dev.vendor_id, dev.product_id)
                 ]
                 dev.assignment_mode = 'live'
+            elif self._address_key(dev) in live_by_address:
+                dev.assigned_vm = live_by_address[self._address_key(dev)]
+                dev.assignment_mode = 'live'
+
+            if dev.assignment_mode == 'auto' and dev.assigned_vm in running_attached:
+                ids, addresses = running_attached[dev.assigned_vm]
+                dev.attached = (
+                    (dev.vendor_id, dev.product_id) in ids
+                    or self._address_key(dev) in addresses
+                )
 
         return devices
+
+    @staticmethod
+    def _address_key(dev):
+        try:
+            return (int(dev.bus), int(dev.device))
+        except (TypeError, ValueError):
+            return None
 
     def _enrich_device(self, dev, dev_path):
         # Get manufacturer/product from lsusb -D
@@ -188,7 +211,15 @@ class USBService:
         return rules
 
     def _get_live_assignments(self):
+        """USB devices in running VMs.
+
+        Returns (by vendor:product, by (bus, device), per-VM attached sets).
+        Devices passed through by bus:device (duplicate IDs, serial- or
+        port-matched) only appear in the second map.
+        """
         assignments = {}
+        by_address = {}
+        attached = {}
         try:
             vms = self._libvirt.list_vms()
             for vm in vms:
@@ -196,12 +227,22 @@ class USBService:
                     continue
                 try:
                     usb_devs = self._libvirt.get_vm_usb_devices(vm['name'])
-                    for dev in usb_devs:
-                        if dev.get('addressing') == 'vendor':
-                            key = (dev['vendor_id'], dev['product_id'])
-                            assignments[key] = vm['name']
                 except Exception:
-                    pass
+                    continue
+                ids, addresses = set(), set()
+                for dev in usb_devs:
+                    if dev.get('addressing') == 'vendor':
+                        key = (dev['vendor_id'], dev['product_id'])
+                        assignments[key] = vm['name']
+                        ids.add(key)
+                    elif dev.get('addressing') == 'address':
+                        try:
+                            key = (int(dev['bus']), int(dev['device']))
+                        except (KeyError, ValueError):
+                            continue
+                        by_address[key] = vm['name']
+                        addresses.add(key)
+                attached[vm['name']] = (ids, addresses)
         except Exception:
             pass
-        return assignments
+        return assignments, by_address, attached
