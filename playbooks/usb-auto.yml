@@ -297,10 +297,18 @@
           mkdir -p "$LOCK_DIR"
           LOCK_FILE="$LOCK_DIR/${VENDOR}-${PRODUCT}.lock"
 
-          exec 9>"$LOCK_FILE"
-          flock -w 10 9 || exit 1
-
           log() { logger -t vm-usb-passthrough "$@"; }
+
+          # Serialises actions on one vendor:product. Devices sharing an ID
+          # (e.g. several Picos) all fire at once on VM start, and each holder
+          # can take ~5s (settle, attach, guest check), so the wait must cover
+          # the whole queue -- a 10s wait made the last one give up silently.
+          exec 9>"$LOCK_FILE"
+          if ! flock -w 120 9; then
+            log "Timed out waiting for $LOCK_FILE: $ACTION $VM $VENDOR:$PRODUCT${SERIAL:+ serial=$SERIAL}${PORT:+ port=$PORT} skipped"
+            exit 1
+          fi
+
           log "$ACTION $VM $VENDOR:$PRODUCT${SERIAL:+ serial=$SERIAL}${PORT:+ port=$PORT}"
 
           # User with SSH access to guest VMs (for xHCI recovery)
@@ -762,8 +770,24 @@
           {% endif %}
       register: udev_rule
 
+    # Re-fire the add event for this device only. Matching on vendor:product
+    # alone re-triggered every device sharing the ID (all five Picos), whose
+    # concurrent re-attaches then raced for the per-ID lock.
     - name: Reload udev rules
-      shell: udevadm control --reload-rules && udevadm trigger --action=add --attr-match=idVendor={{ usb_vendor }} --attr-match=idProduct={{ usb_product }}
+      shell: |
+        set -euo pipefail
+        udevadm control --reload-rules
+        {% if usb_port %}
+        if [ -d "/sys/bus/usb/devices/{{ usb_port }}" ]; then
+          udevadm trigger --action=add "/sys/bus/usb/devices/{{ usb_port }}"
+        fi
+        {% elif usb_serial %}
+        udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor={{ usb_vendor }} --attr-match=idProduct={{ usb_product }} --attr-match=serial={{ usb_serial }}
+        {% else %}
+        udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor={{ usb_vendor }} --attr-match=idProduct={{ usb_product }}
+        {% endif %}
+      args:
+        executable: /bin/bash
       when: udev_rule is changed
 
     - name: Attach device now if plugged in and VM running
